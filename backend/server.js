@@ -402,8 +402,8 @@ app.get('/api', (req, res) => {
   res.json({ 
     success: true, 
     message: 'AutoWorkshop Pro API is running.',
-    version: 'production-v2.3.0-waba-4778078332414981-verified',
-    description: 'Official WhatsApp sender verified: +91 91771 77509 (Phone ID: 1435390016330145, WABA: 4778078332414981), Graph API ownership confirmed'
+    version: 'production-v2.4.0-whatsapp-photo-workflow-verified',
+    description: 'Official WhatsApp sender (+91 91771 77509) and Job Card WhatsApp photo sharing workflow end-to-end verified'
   });
 });
 
