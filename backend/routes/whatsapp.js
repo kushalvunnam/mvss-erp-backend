@@ -138,39 +138,79 @@ router.post('/webhook', async (req, res) => {
                                 console.warn('[WhatsApp Webhook] Error syncing status to Estimate.whatsappHistory:', estSyncErr.message);
                             }
 
-                            // Synchronize delivery status directly to JobCard.whatsappHistory
+                            // Synchronize delivery status directly to JobCard.whatsappHistory and individual items
                             try {
                                 const JobCard = require('../models/JobCard');
-                                const jcUpdateFields = {
-                                    'whatsappHistory.$.status': statusString,
-                                    'whatsappHistory.$.lastAttemptAt': statusTimestamp
-                                };
-                                if (statusString === 'delivered') {
-                                    jcUpdateFields['whatsappHistory.$.deliveredAt'] = statusTimestamp;
-                                } else if (statusString === 'read') {
-                                    jcUpdateFields['whatsappHistory.$.readAt'] = statusTimestamp;
-                                } else if (statusString === 'failed') {
-                                    const errObj = status.errors?.[0];
-                                    const errorText = errObj
-                                        ? `[Code ${errObj.code}] ${errObj.title || 'Error'}: ${errObj.message || ''}${errObj.error_data?.details ? ` (${errObj.error_data.details})` : ''}`
-                                        : 'Meta Delivery Failed';
-                                    jcUpdateFields['whatsappHistory.$.error'] = errorText;
-                                    jcUpdateFields['whatsappHistory.$.errorMessage'] = errorText;
-                                    jcUpdateFields['whatsappHistory.$.metaErrorCode'] = String(errObj?.code || '');
-                                    jcUpdateFields['whatsappHistory.$.failedAt'] = statusTimestamp;
-                                }
+                                const matchedJobCards = await JobCard.find({
+                                    $or: [
+                                        { 'whatsappHistory.items.messageId': messageId },
+                                        { 'whatsappHistory.messageIds': messageId },
+                                        { 'whatsappHistory.messageId': messageId }
+                                    ]
+                                });
 
-                                const jcResult1 = await JobCard.updateMany(
-                                    { 'whatsappHistory.messageId': messageId },
-                                    { $set: jcUpdateFields }
-                                );
-                                const jcResult2 = await JobCard.updateMany(
-                                    { 'whatsappHistory.messageIds': messageId },
-                                    { $set: jcUpdateFields }
-                                );
-                                const totalJcUpdated = (jcResult1.modifiedCount || 0) + (jcResult2.modifiedCount || 0);
-                                if (totalJcUpdated > 0) {
-                                    console.log(`[WhatsApp Webhook] Synced status '${statusString}' for messageId ${messageId} to ${totalJcUpdated} JobCard record(s)`);
+                                for (const jobCard of matchedJobCards) {
+                                    let jcModified = false;
+                                    for (const h of jobCard.whatsappHistory || []) {
+                                        let itemMatched = false;
+                                        if (Array.isArray(h.items)) {
+                                            for (const it of h.items) {
+                                                if (it.messageId === messageId) {
+                                                    itemMatched = true;
+                                                    it.status = statusString;
+                                                    if (statusString === 'delivered') it.deliveredAt = statusTimestamp;
+                                                    else if (statusString === 'read') it.readAt = statusTimestamp;
+                                                    else if (statusString === 'failed') {
+                                                        const errObj = status.errors?.[0];
+                                                        it.error = errObj ? `[Code ${errObj.code}] ${errObj.title || 'Error'}: ${errObj.message || ''}` : 'Meta Delivery Failed';
+                                                        it.failedAt = statusTimestamp;
+                                                    }
+                                                    jcModified = true;
+                                                }
+                                            }
+                                        }
+
+                                        if (itemMatched || h.messageId === messageId || (h.messageIds && h.messageIds.includes(messageId))) {
+                                            if (Array.isArray(h.items) && h.items.length > 0) {
+                                                const allDelivered = h.items.every(i => ['delivered', 'read'].includes(i.status));
+                                                const allRead = h.items.every(i => i.status === 'read');
+                                                const anyFailed = h.items.some(i => i.status === 'failed');
+                                                const allFailed = h.items.every(i => i.status === 'failed');
+
+                                                if (allRead) {
+                                                    h.status = 'read';
+                                                    h.readAt = statusTimestamp;
+                                                } else if (allDelivered) {
+                                                    h.status = 'delivered';
+                                                    h.deliveredAt = statusTimestamp;
+                                                } else if (allFailed) {
+                                                    h.status = 'failed';
+                                                    h.failedAt = statusTimestamp;
+                                                } else if (anyFailed) {
+                                                    h.status = 'partial';
+                                                } else {
+                                                    h.status = statusString;
+                                                }
+                                            } else {
+                                                h.status = statusString;
+                                                if (statusString === 'delivered') h.deliveredAt = statusTimestamp;
+                                                else if (statusString === 'read') h.readAt = statusTimestamp;
+                                                else if (statusString === 'failed') {
+                                                    const errObj = status.errors?.[0];
+                                                    h.error = errObj ? `[Code ${errObj.code}] ${errObj.title || 'Error'}: ${errObj.message || ''}` : 'Meta Delivery Failed';
+                                                    h.errorMessage = h.error;
+                                                    h.metaErrorCode = String(errObj?.code || '');
+                                                    h.failedAt = statusTimestamp;
+                                                }
+                                            }
+                                            h.lastAttemptAt = statusTimestamp;
+                                            jcModified = true;
+                                        }
+                                    }
+                                    if (jcModified) {
+                                        await jobCard.save();
+                                        console.log(`[WhatsApp Webhook] Synced status '${statusString}' for messageId ${messageId} to JobCard ${jobCard.jobCardNo}`);
+                                    }
                                 }
                             } catch (jcSyncErr) {
                                 console.warn('[WhatsApp Webhook] Error syncing status to JobCard.whatsappHistory:', jcSyncErr.message);
@@ -349,6 +389,8 @@ router.post('/webhook', async (req, res) => {
                             try {
                                 const JobCard = require('../models/JobCard');
                                 const { sendImageMessage } = require('../services/whatsappService');
+                                const { downloadPhotoStream } = require('../utils/gridfs');
+                                const mongoose = require('mongoose');
                                 const digits = String(fromPhone).replace(/\D/g, '');
                                 const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
 
@@ -370,50 +412,118 @@ router.post('/webhook', async (req, res) => {
                                     );
 
                                     for (const queueItem of matchingEntries) {
+                                        // Lock queue item against concurrent duplicate webhook executions
+                                        queueItem.status = 'sending';
+                                        await jc.save();
+
                                         console.log(`[WhatsApp Webhook] Auto-delivering queued photos for Job Card ${jc.jobCardNo} to ${fromPhone} (24h window active)`);
                                         const serverBase = process.env.PUBLIC_API_URL || process.env.API_BASE_URL || 'https://mvss-erp-backend.onrender.com';
                                         const sentWamids = [];
-                                        const photoUrls = queueItem.photoUrls || [];
 
-                                        for (let pIdx = 0; pIdx < photoUrls.length; pIdx++) {
-                                            const pUrl = photoUrls[pIdx];
-                                            const finalImgUrl = (pUrl.startsWith('http://') || pUrl.startsWith('https://'))
-                                                ? pUrl
-                                                : `${serverBase}${pUrl.startsWith('/') ? '' : '/'}${pUrl}`;
+                                        // Ensure items array is populated
+                                        if (!Array.isArray(queueItem.items) || queueItem.items.length === 0) {
+                                            const rawPhotoIds = queueItem.photoIds || [];
+                                            const rawUrls = queueItem.photoUrls || [];
+                                            const count = Math.max(rawPhotoIds.length, rawUrls.length);
+                                            queueItem.items = [];
+                                            for (let i = 0; i < count; i++) {
+                                                const pId = rawPhotoIds[i] || (jc.photos?.[i] ? String(jc.photos[i]._id || jc.photos[i].publicId) : `photo_${i}`);
+                                                const u = rawUrls[i] || (jc.photos?.[i]?.url || '');
+                                                queueItem.items.push({
+                                                  photoId: String(pId),
+                                                  url: u,
+                                                  photoType: jc.photos?.find(p => String(p._id) === String(pId))?.photoType || 'Vehicle',
+                                                  status: 'queued',
+                                                  messageId: null,
+                                                  caption: queueItem.caption || `Vehicle photo [${i + 1}/${count}] for Job Card ${jc.jobCardNo}`
+                                                });
+                                            }
+                                        }
+
+                                        const totalPhotos = queueItem.items.length;
+
+                                        for (let pIdx = 0; pIdx < totalPhotos; pIdx++) {
+                                            const item = queueItem.items[pIdx];
+                                            const matchingPhoto = (jc.photos || []).find(p => 
+                                                String(p._id || p.publicId || p.url) === String(item.photoId) || p.url === item.url
+                                            );
+
+                                            let photoBuffer = null;
+                                            let finalImgUrl = item.url || matchingPhoto?.url || '';
+
+                                            if (finalImgUrl) {
+                                                if (finalImgUrl.startsWith('http://') || finalImgUrl.startsWith('https://')) {
+                                                    // Absolute external or hosted URL
+                                                } else if (finalImgUrl.includes('/api/jobcards/photo/')) {
+                                                    const fileId = finalImgUrl.split('/api/jobcards/photo/')[1].split('?')[0];
+                                                    finalImgUrl = `${serverBase}/api/jobcards/photo/${fileId}`;
+                                                    if (mongoose.isValidObjectId(fileId)) {
+                                                        try {
+                                                            const stream = downloadPhotoStream(fileId);
+                                                            photoBuffer = await new Promise((resolve, reject) => {
+                                                                const chunks = [];
+                                                                stream.on('data', chunk => chunks.push(chunk));
+                                                                stream.on('end', () => resolve(Buffer.concat(chunks)));
+                                                                stream.on('error', err => reject(err));
+                                                            });
+                                                        } catch (bufErr) {
+                                                            console.warn(`[WhatsApp Webhook] Could not read GridFS buffer for ${fileId}:`, bufErr.message);
+                                                        }
+                                                    }
+                                                } else {
+                                                    finalImgUrl = `${serverBase}${finalImgUrl.startsWith('/') ? '' : '/'}${finalImgUrl}`;
+                                                }
+                                            }
+
+                                            item.status = 'sending';
+                                            const captionText = item.caption || (totalPhotos > 1
+                                                ? `${queueItem.caption || 'Vehicle Photo'} [${pIdx + 1}/${totalPhotos}] for Job Card ${jc.jobCardNo}`
+                                                : `${queueItem.caption || 'Vehicle Photo'} for Job Card ${jc.jobCardNo}`);
+
                                             try {
                                                 const imgRes = await sendImageMessage({
                                                     to: fromPhone,
                                                     imageUrl: finalImgUrl,
-                                                    caption: queueItem.caption || `Vehicle photo [${pIdx + 1}/${photoUrls.length}] for Job Card ${jc.jobCardNo}`,
+                                                    imageBuffer: photoBuffer,
+                                                    filename: matchingPhoto?.originalName || `vehicle_photo_${pIdx + 1}.jpg`,
+                                                    caption: captionText,
                                                     recipientName: queueItem.recipientName || 'Valued Customer',
                                                     relatedEntity: jc._id,
                                                     onModel: 'JobCard',
-                                                    idempotencyKey: `auto_photo_${jc._id}_${pIdx}_${Date.now()}`
+                                                    idempotencyKey: `auto_photo_${jc._id}_${item.photoId || pIdx}_${queueItem.sentAt ? new Date(queueItem.sentAt).getTime() : Date.now()}`
                                                 });
                                                 if (imgRes && imgRes.messageId) {
+                                                    item.status = 'sent';
+                                                    item.messageId = imgRes.messageId;
+                                                    item.sentAt = new Date();
+                                                    item.error = null;
                                                     sentWamids.push(imgRes.messageId);
                                                 }
                                             } catch (autoSendErr) {
                                                 console.error('[WhatsApp Webhook] Auto-deliver photo error:', autoSendErr.message);
+                                                item.status = 'failed';
+                                                item.error = autoSendErr.message || 'Dispatch failed';
+                                                item.failedAt = new Date();
                                             }
                                         }
 
-                                        if (sentWamids.length === photoUrls.length && photoUrls.length > 0) {
+                                        queueItem.customerReplied = true;
+                                        queueItem.customerRepliedAt = new Date();
+                                        queueItem.autoDeliveredAt = new Date();
+                                        queueItem.sentAt = new Date();
+                                        queueItem.messageIds = sentWamids;
+                                        queueItem.messageId = sentWamids[0] || queueItem.messageId;
+
+                                        if (sentWamids.length === totalPhotos && totalPhotos > 0) {
                                             queueItem.status = 'accepted';
-                                            queueItem.messageId = sentWamids[0];
-                                            queueItem.messageIds = sentWamids;
-                                            queueItem.sentAt = new Date();
-                                            queueItem.autoDeliveredAt = new Date();
+                                            queueItem.error = null;
                                             await jc.save();
                                             console.log(`[WhatsApp Webhook] All ${sentWamids.length} queued photo(s) auto-delivered to ${fromPhone} for Job Card ${jc.jobCardNo}`);
                                         } else if (sentWamids.length > 0) {
                                             queueItem.status = 'partial';
-                                            queueItem.messageId = sentWamids[0];
-                                            queueItem.messageIds = sentWamids;
-                                            queueItem.sentAt = new Date();
-                                            queueItem.error = `Partially delivered ${sentWamids.length} of ${photoUrls.length} photos.`;
+                                            queueItem.error = `Partially delivered ${sentWamids.length} of ${totalPhotos} photos.`;
                                             await jc.save();
-                                            console.log(`[WhatsApp Webhook] Partially auto-delivered ${sentWamids.length}/${photoUrls.length} queued photo(s) to ${fromPhone} for Job Card ${jc.jobCardNo}`);
+                                            console.log(`[WhatsApp Webhook] Partially auto-delivered ${sentWamids.length}/${totalPhotos} queued photo(s) to ${fromPhone} for Job Card ${jc.jobCardNo}`);
                                         } else {
                                             queueItem.status = 'failed';
                                             queueItem.error = 'Failed to auto-deliver vehicle photos after customer reply.';
@@ -900,6 +1010,20 @@ router.patch('/automations', auth, restrictTo('Admin', 'Super Admin'), (req, res
         applied,
         automations: getAutomationStatus()
     });
+});
+
+// Standalone endpoint for live photo template status (Meta approval & WABA verification)
+router.get('/photo-template-status', (req, res) => {
+    try {
+        const { getPhotoTemplateStatus } = require('../services/whatsappService');
+        const statusInfo = getPhotoTemplateStatus();
+        return res.json({
+            success: true,
+            ...statusInfo
+        });
+    } catch (err) {
+        return res.status(500).json({ success: false, error: err.message });
+    }
 });
 
 module.exports = router;

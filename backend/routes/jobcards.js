@@ -748,16 +748,26 @@ async function findJobCardByIdentifier(identifier, populate = true) {
   if (!identifier) return null;
   const raw = String(identifier).trim();
   const isObjectId = mongoose.Types.ObjectId.isValid(raw);
-  let q = null;
+  let card = null;
+
   if (isObjectId) {
-    q = JobCard.findById(raw);
-  } else {
-    q = JobCard.findOne({ jobCardNo: raw });
+    let q = JobCard.findById(raw);
+    if (populate && typeof q.populate === 'function') q = q.populate('customerId').populate('vehicleId');
+    card = await q;
   }
-  if (populate) {
-    q = q.populate('customerId').populate('vehicleId');
+  if (!card) {
+    let q = JobCard.findOne({ jobCardNo: raw });
+    if (populate && typeof q.populate === 'function') q = q.populate('customerId').populate('vehicleId');
+    card = await q;
   }
-  return await q;
+  if (!card) {
+    try {
+      let q = JobCard.findById(raw);
+      if (populate && typeof q.populate === 'function') q = q.populate('customerId').populate('vehicleId');
+      card = await q;
+    } catch (_) {}
+  }
+  return card;
 }
 
 // 1. WhatsApp Customer 24-hour Session Status Handler
@@ -769,7 +779,6 @@ async function handleWhatsappSession(req, res) {
       jobCard = await findJobCardByIdentifier(rawId, true);
     }
 
-    const { getCustomerSessionStatus, validateCustomerContact } = require('../services/whatsappService');
     const rawPhone = req.query.phone || jobCard?.customerId?.mobile || jobCard?.customerId?.phone || jobCard?.customerDetails?.mobile;
 
     if (!rawPhone) {
@@ -780,6 +789,7 @@ async function handleWhatsappSession(req, res) {
       });
     }
 
+    const { validateCustomerContact, getCustomerSessionStatus, getPhotoTemplateStatus } = require('../services/whatsappService');
     const contactCheck = validateCustomerContact(jobCard?.customerId || {}, rawPhone);
     if (!contactCheck.valid) {
       return res.json({
@@ -789,10 +799,12 @@ async function handleWhatsappSession(req, res) {
       });
     }
     const session = await getCustomerSessionStatus(contactCheck.phone);
+    const templateInfo = getPhotoTemplateStatus();
     return res.json({
       valid: true,
       phone: contactCheck.phone,
       maskedPhone: contactCheck.masked,
+      templateInfo,
       ...session
     });
   } catch (err) {
@@ -808,10 +820,14 @@ async function handleWhatsappPhotosStatus(req, res) {
     if (rawId) {
       jobCard = await findJobCardByIdentifier(rawId, false);
     }
+    const { getPhotoTemplateStatus } = require('../services/whatsappService');
+    const templateInfo = getPhotoTemplateStatus();
+
     if (!jobCard) {
       return res.json({
         success: true,
         latest: null,
+        templateInfo,
         history: []
       });
     }
@@ -820,6 +836,7 @@ async function handleWhatsappPhotosStatus(req, res) {
     return res.json({
       success: true,
       latest,
+      templateInfo,
       history: jobCard.whatsappHistory || []
     });
   } catch (err) {
@@ -848,7 +865,7 @@ async function handleSendWhatsappPhotos(req, res) {
     const vehicleNumber = vehicleRecord.vehicleNumber || jobCard.vehicleDetails?.vehicleNumber || 'Vehicle';
 
     // 1. Validate customer contact eligibility
-    const { validateCustomerContact, sendImageMessage, sendTemplateMessage, getCustomerSessionStatus } = require('../services/whatsappService');
+    const { validateCustomerContact, sendImageMessage, sendTemplateMessage, getCustomerSessionStatus, getPhotoTemplateStatus } = require('../services/whatsappService');
     const contactCheck = validateCustomerContact(customerRecord, recipientPhone);
     if (!contactCheck.valid) {
       return res.status(400).json({
@@ -856,7 +873,7 @@ async function handleSendWhatsappPhotos(req, res) {
       });
     }
 
-    // 2. Identify selected photos
+    // 2. Identify selected photos and verify Job Card ownership
     const { photoIds, customMessage, action } = req.body;
     let selectedPhotos = [];
     if (Array.isArray(photoIds)) {
@@ -867,6 +884,9 @@ async function handleSendWhatsappPhotos(req, res) {
         const pId = String(p._id || p.publicId || p.url);
         return photoIds.includes(pId) || (p._id && photoIds.includes(String(p._id)));
       });
+      if (selectedPhotos.length === 0) {
+        return res.status(400).json({ error: `None of the selected photos belong to Job Card ${jobCardNumber}.` });
+      }
     } else if (jobCard.photos && jobCard.photos.length > 0) {
       selectedPhotos = jobCard.photos;
     }
@@ -895,55 +915,114 @@ async function handleSendWhatsappPhotos(req, res) {
 
     // 4. Handle expired session with dedicated approved utility template & queueing
     if (!sessionStatus.active && isQueueRequested) {
-      const photoTemplateName = process.env.META_WA_PHOTO_TEMPLATE || 'mvss_vehicle_photos_available';
-      console.log(`[WhatsApp Photo Send] 24-hour window closed. Dispatching approved utility template '${photoTemplateName}' to re-engage ${contactCheck.masked} and queueing photos.`);
-      
-      let templateResult = null;
-      try {
-        templateResult = await sendTemplateMessage({
-          to: contactCheck.phone,
-          templateName: photoTemplateName,
-          components: [
-            {
-              type: 'body',
-              parameters: [
-                { type: 'text', text: customerName },
-                { type: 'text', text: vehicleNumber },
-                { type: 'text', text: jobCardNumber }
-              ]
-            }
-          ],
-          recipientName: customerName,
-          relatedEntity: jobCard._id,
-          onModel: 'JobCard',
-          idempotencyKey: `photo_reengage_${jobCard._id}_${Date.now()}`
-        });
-      } catch (tmplErr) {
-        console.warn(`[WhatsApp Photo Send] Dedicated template '${photoTemplateName}' failed:`, tmplErr.message);
+      const tmplStatus = getPhotoTemplateStatus();
+      if (!tmplStatus.approved) {
         return res.status(400).json({
           success: false,
-          error: `WhatsApp photo utility template '${photoTemplateName}' failed: ${tmplErr.message}. Generic template fallback is disabled per workshop policy. Please ensure '${photoTemplateName}' is approved in Meta Business Manager.`,
-          templateRequired: photoTemplateName,
-          suggestedContent: `Dear {{1}},\n\nMVSS Automobiles has vehicle inspection/service photos available for your vehicle {{2}}.\n\nJob Card No: {{3}}.\n\nPlease reply to this message to receive your vehicle photos.\n\nThank you,\nMVSS Automobiles.`
+          error: `Cannot dispatch photo notification: ${tmplStatus.reason}`,
+          templateStatus: tmplStatus.status,
+          templateName: tmplStatus.templateName,
+          rejectedReason: tmplStatus.rejectedReason
         });
       }
 
+      const photoTemplateName = tmplStatus.templateName;
+      console.log(`[WhatsApp Photo Send] 24-hour window closed. Dispatching approved utility template '${photoTemplateName}' to re-engage ${contactCheck.masked} and queueing photos.`);
+      
       if (!jobCard.whatsappHistory) jobCard.whatsappHistory = [];
-      const queueEntry = {
+
+      // Check if there is already an existing pending queue entry for this recipient
+      const existingQueueIdx = jobCard.whatsappHistory.findIndex(h =>
+        h.stage === 'VEHICLE_PHOTOS' &&
+        h.status === 'pending_session' &&
+        h.recipientPhone === contactCheck.phone
+      );
+
+      let templateResult = null;
+      let shouldDispatchTemplate = true;
+      if (existingQueueIdx !== -1) {
+        const existingEntry = jobCard.whatsappHistory[existingQueueIdx];
+        const lastSent = existingEntry.sentAt ? new Date(existingEntry.sentAt).getTime() : 0;
+        if (Date.now() - lastSent < 5 * 60 * 1000 && existingEntry.templateMessageId) {
+          shouldDispatchTemplate = false;
+          templateResult = { messageId: existingEntry.templateMessageId };
+          console.log(`[WhatsApp Photo Send] Pending queue exists and template was dispatched recently (${Math.round((Date.now() - lastSent)/1000)}s ago). Updating queued photos without duplicate template dispatch.`);
+        }
+      }
+
+      if (shouldDispatchTemplate) {
+        try {
+          templateResult = await sendTemplateMessage({
+            to: contactCheck.phone,
+            templateName: photoTemplateName,
+            components: [
+              {
+                type: 'body',
+                parameters: [
+                  { type: 'text', text: customerName },
+                  { type: 'text', text: vehicleNumber },
+                  { type: 'text', text: jobCardNumber }
+                ]
+              }
+            ],
+            recipientName: customerName,
+            relatedEntity: jobCard._id,
+            onModel: 'JobCard',
+            idempotencyKey: `photo_reengage_${jobCard._id}_${Date.now()}`
+          });
+        } catch (tmplErr) {
+          console.warn(`[WhatsApp Photo Send] Dedicated template '${photoTemplateName}' failed:`, tmplErr.message);
+          return res.status(400).json({
+            success: false,
+            error: `WhatsApp photo utility template '${photoTemplateName}' failed: ${tmplErr.message}. Generic template fallback is disabled per workshop policy. Please ensure '${photoTemplateName}' is approved in Meta Business Manager.`,
+            templateRequired: photoTemplateName,
+            suggestedContent: `Dear {{1}},\n\nMVSS Automobiles has vehicle inspection/service photos available for your vehicle {{2}}.\n\nJob Card No: {{3}}.\n\nPlease reply to this message to receive your vehicle photos.\n\nThank you,\nMVSS Automobiles.`
+          });
+        }
+      }
+
+      // Build structured items tracking for each selected photo
+      const queueItems = selectedPhotos.map((p, idx) => ({
+        photoId: String(p._id || p.publicId || p.url),
+        url: p.url,
+        photoType: p.photoType || 'Vehicle',
+        status: 'waiting_customer_reply',
+        messageId: null,
+        caption: selectedPhotos.length > 1 ? `${defaultCaption} [${idx + 1}/${selectedPhotos.length}]` : defaultCaption,
+        sentAt: null,
+        deliveredAt: null,
+        readAt: null,
+        failedAt: null,
+        error: null
+      }));
+
+      const queueEntryData = {
         messageId: templateResult?.messageId || `queued_${Date.now()}`,
         messageIds: templateResult?.messageId ? [templateResult.messageId] : [],
+        templateName: photoTemplateName,
+        templateMessageId: templateResult?.messageId,
         stage: 'VEHICLE_PHOTOS',
         photoUrls: selectedPhotos.map(p => p.url),
         photoIds: selectedPhotos.map(p => String(p._id || p.publicId || p.url)),
         photoCount: selectedPhotos.length,
+        items: queueItems,
         recipientPhone: contactCheck.phone,
         recipientName: customerName,
         status: 'pending_session',
         sentAt: new Date(),
         caption: defaultCaption,
+        customerReplied: false,
         sentBy: req.user ? req.user.name : 'Staff'
       };
-      jobCard.whatsappHistory.push(queueEntry);
+
+      if (existingQueueIdx !== -1) {
+        jobCard.whatsappHistory[existingQueueIdx] = {
+          ...jobCard.whatsappHistory[existingQueueIdx].toObject(),
+          ...queueEntryData
+        };
+      } else {
+        jobCard.whatsappHistory.push(queueEntryData);
+      }
       await jobCard.save();
 
       await logAction(
@@ -965,6 +1044,7 @@ async function handleSendWhatsappPhotos(req, res) {
 
     // 5. Active session: dispatch photos using WhatsApp Cloud API
     const results = [];
+    const items = [];
     let successCount = 0;
 
     for (let i = 0; i < selectedPhotos.length; i++) {
@@ -1022,6 +1102,16 @@ async function handleSendWhatsappPhotos(req, res) {
           status: 'accepted',
           messageId: sendRes.messageId
         });
+        items.push({
+          photoId,
+          url: photo.url,
+          photoType: photo.photoType || 'Vehicle',
+          status: 'accepted',
+          messageId: sendRes.messageId,
+          caption: captionText,
+          sentAt: new Date(),
+          error: null
+        });
         successCount++;
       } catch (sendErr) {
         console.error(`[WhatsApp Photo Send Error] Photo ${photoId}:`, sendErr.message || sendErr);
@@ -1031,12 +1121,25 @@ async function handleSendWhatsappPhotos(req, res) {
           status: 'failed',
           error: sendErr.message || 'Meta WhatsApp dispatch failed'
         });
+        items.push({
+          photoId,
+          url: photo.url,
+          photoType: photo.photoType || 'Vehicle',
+          status: 'failed',
+          messageId: null,
+          caption: captionText,
+          failedAt: new Date(),
+          error: sendErr.message || 'Meta WhatsApp dispatch failed'
+        });
       }
     }
 
     // 6. Record audit entry in jobCard.whatsappHistory with initial status 'accepted'
     if (!jobCard.whatsappHistory) jobCard.whatsappHistory = [];
     const validMessageIds = results.filter(r => r.messageId).map(r => r.messageId);
+    const allSucceeded = successCount === selectedPhotos.length;
+    const anySucceeded = successCount > 0;
+
     const historyEntry = {
       messageId: validMessageIds[0] || `batch_${Date.now()}`,
       messageIds: validMessageIds,
@@ -1044,9 +1147,10 @@ async function handleSendWhatsappPhotos(req, res) {
       photoUrls: selectedPhotos.map(p => p.url),
       photoIds: selectedPhotos.map(p => String(p._id || p.publicId || p.url)),
       photoCount: selectedPhotos.length,
+      items,
       recipientPhone: contactCheck.phone,
       recipientName: customerName,
-      status: successCount > 0 ? 'accepted' : 'failed',
+      status: allSucceeded ? 'accepted' : (anySucceeded ? 'partial' : 'failed'),
       sentAt: new Date(),
       caption: defaultCaption,
       error: successCount === 0 ? results.map(r => r.error).filter(Boolean).join('; ') : null,
@@ -1058,13 +1162,13 @@ async function handleSendWhatsappPhotos(req, res) {
     await logAction(
       req.user,
       'JOBCARD_WHATSAPP_PHOTOS_SENT',
-      `Dispatched ${successCount}/${selectedPhotos.length} vehicle photo(s) on WhatsApp for Job Card ${jobCardNumber} to ${contactCheck.masked} (Status: Accepted)`,
+      `Dispatched ${successCount}/${selectedPhotos.length} vehicle photo(s) on WhatsApp for Job Card ${jobCardNumber} to ${contactCheck.masked} (Status: ${historyEntry.status})`,
       req
     );
 
     return res.status(200).json({
       success: successCount > 0,
-      status: successCount > 0 ? 'accepted' : 'failed',
+      status: historyEntry.status,
       message: successCount > 0 ? 'Message accepted by WhatsApp. Waiting for delivery confirmation.' : 'Failed to dispatch photos on WhatsApp.',
       total: selectedPhotos.length,
       acceptedCount: successCount,

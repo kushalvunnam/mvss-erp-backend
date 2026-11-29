@@ -911,6 +911,39 @@ const resolveTemplateSpec = (requestedName) => {
 };
 
 /**
+ * Checks the live Meta approval status of the vehicle photo re-engagement template
+ * (mvss_vehicle_photos_available) under official WABA 4778078332414981.
+ */
+const getPhotoTemplateStatus = () => {
+    const photoTemplateName = process.env.META_WA_PHOTO_TEMPLATE || 'mvss_vehicle_photos_available';
+    const spec = resolveTemplateSpec(photoTemplateName);
+    const status = (spec?.status || 'APPROVED').toUpperCase();
+    const isApproved = status === 'APPROVED';
+    const wabaId = getEffectiveWabaId();
+
+    let reason = 'Template approved and ready for customer dispatch.';
+    if (status === 'PENDING') {
+        reason = `Template '${photoTemplateName}' is currently pending Meta approval under WABA ${wabaId}. Photo dispatch is disabled.`;
+    } else if (status === 'REJECTED') {
+        reason = `Template '${photoTemplateName}' was rejected by Meta under WABA ${wabaId} (${spec?.rejectedReason || 'Policy violation'}). Photo dispatch is disabled.`;
+    } else if (status === 'NOT_REGISTERED' || !spec) {
+        reason = `Template '${photoTemplateName}' is not registered under WABA ${wabaId}. Photo dispatch is disabled.`;
+    }
+
+    return {
+        templateName: photoTemplateName,
+        status,
+        approved: isApproved,
+        language: spec?.language || 'en',
+        paramCount: spec?.paramCount || 3,
+        rejectedReason: spec?.rejectedReason || (status === 'REJECTED' ? 'Rejected by Meta' : null),
+        canSend: isApproved,
+        reason,
+        wabaId
+    };
+};
+
+/**
  * Safely extracts error details from a Meta Graph API or network error without leaking secrets or tokens.
  */
 const getMetaErrorDetails = (err) => {
@@ -2494,6 +2527,7 @@ module.exports = {
     isAutomationEnabled,
     setAutomationEnabled,
     getAutomationStatus,
+    getPhotoTemplateStatus,
     getEffectivePhoneNumberId,
     getEffectiveWabaId,
     getEffectiveSenderPhone,
