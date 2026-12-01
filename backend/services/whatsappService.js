@@ -964,7 +964,9 @@ const getPhotoTemplateStatus = () => {
     const status = spec?.status ? String(spec.status).toUpperCase() : (hasLiveSyncRun ? 'NOT_REGISTERED' : 'UNVERIFIED');
     const isApproved = status === 'APPROVED';
     const wabaId = getEffectiveWabaId();
-    const phoneDisconnected = phoneConnectionState.checked && phoneConnectionState.connected === false;
+    const phoneDisconnected = phoneConnectionState.checked &&
+        phoneConnectionState.connected === false &&
+        phoneConnectionState.status !== 'RATE_LIMITED';
 
     let reason = 'Template approved and ready for customer dispatch.';
     if (status === 'PENDING') {
@@ -1266,18 +1268,28 @@ const syncMetaTemplates = async (customAxios = axios) => {
         } catch (phoneErr) {
             const errDetails = getMetaErrorDetails(phoneErr);
             auditReport.phoneVerification.error = errDetails.formatted;
-            phoneConnectionState = {
-                checked: true,
-                connected: false,
-                status: 'ERROR',
-                codeVerificationStatus: null,
-                platformType: null,
-                qualityRating: null,
-                displayPhoneNumber: null,
-                verifiedName: null,
-                error: errDetails.formatted,
-                lastCheckedAt: new Date().toISOString()
-            };
+            if (errDetails.code === 80008) {
+                phoneConnectionState = {
+                    ...phoneConnectionState,
+                    checked: true,
+                    status: 'RATE_LIMITED',
+                    error: errDetails.formatted,
+                    lastCheckedAt: new Date().toISOString()
+                };
+            } else {
+                phoneConnectionState = {
+                    checked: true,
+                    connected: false,
+                    status: 'ERROR',
+                    codeVerificationStatus: null,
+                    platformType: null,
+                    qualityRating: null,
+                    displayPhoneNumber: null,
+                    verifiedName: null,
+                    error: errDetails.formatted,
+                    lastCheckedAt: new Date().toISOString()
+                };
+            }
             console.warn(`[WhatsApp Meta Audit] Phone Number ID ${phoneNumberId} check failed:`, errDetails.formatted);
         }
     } else {
