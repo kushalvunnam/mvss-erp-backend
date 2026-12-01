@@ -267,8 +267,8 @@ const JobCardSchema = new mongoose.Schema({
     templateMessageId: { type: String },
     templateStatus: {
       type: String,
-      enum: ['submitted', 'accepted', 'sent', 'delivered', 'read', 'failed'],
-      default: null
+      enum: ['submitted', 'accepted', 'sent', 'delivered', 'read', 'failed', null],
+      default: undefined
     },
     templateSubmittedAt: { type: Date },
     templateAcceptedAt: { type: Date },

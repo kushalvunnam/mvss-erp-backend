@@ -948,60 +948,68 @@ async function runTestSuite() {
     // TEST I: Direct IMAGE-header template photo delivery when session is expired (NO reply)
     // ---------------------------------------------------------------------------
     console.log('--- TEST I: Direct 4-photo delivery via IMAGE-header template (no customer reply) ---');
-    const jcI = createMockJobCard('jc_test_I_010', 'MVSS/JC/26-27/110', '919444444444');
-    // Confirm blocked cleanly when mvss_vehicle_photo_direct is PENDING/missing
-    dynamicTemplateMap.delete('mvss_vehicle_photo_direct');
-    pendingTemplateMap.set('mvss_vehicle_photo_direct', {
-      name: 'mvss_vehicle_photo_direct',
-      language: 'en',
-      status: 'PENDING',
-      headerFormat: 'IMAGE',
-      paramCount: 3
+    const serverI = await new Promise(resolve => {
+      const s = restartedApp.listen(0, () => resolve(s));
     });
-    let pendingDirectBlocked = false;
+    const baseI = `http://127.0.0.1:${serverI.address().port}`;
     try {
-      await axios.post(`${baseUrl}/api/jobcards/send-whatsapp-photos`, {
+      const jcI = createMockJobCard('jc_test_I_010', 'MVSS/JC/26-27/110', '919444444444');
+      // Confirm blocked cleanly when mvss_vehicle_photo_direct is PENDING/missing
+      dynamicTemplateMap.delete('mvss_vehicle_photo_direct');
+      pendingTemplateMap.set('mvss_vehicle_photo_direct', {
+        name: 'mvss_vehicle_photo_direct',
+        language: 'en',
+        status: 'PENDING',
+        headerFormat: 'IMAGE',
+        paramCount: 3
+      });
+      let pendingDirectBlocked = false;
+      try {
+        await axios.post(`${baseI}/api/jobcards/send-whatsapp-photos`, {
+          jobCardId: jcI._id,
+          photoIds: [jcI.photos[0]._id, jcI.photos[1]._id, jcI.photos[2]._id, jcI.photos[3]._id],
+          phone: '919444444444',
+          action: 'send_direct'
+        }, { headers: { Authorization: `Bearer ${adminToken}` } });
+      } catch (e) {
+        assert.strictEqual(e.response?.status, 400);
+        assert.strictEqual(e.response?.data?.directTemplatePending, true);
+        pendingDirectBlocked = true;
+      }
+      assert(pendingDirectBlocked, 'Pending mvss_vehicle_photo_direct must block send_direct');
+
+      // Approve mvss_vehicle_photo_direct and dispatch all 4 photos directly without reply
+      pendingTemplateMap.delete('mvss_vehicle_photo_direct');
+      dynamicTemplateMap.set('mvss_vehicle_photo_direct', {
+        name: 'mvss_vehicle_photo_direct',
+        language: 'en',
+        status: 'APPROVED',
+        headerFormat: 'IMAGE',
+        paramCount: 3
+      });
+      const beforePayloadsLen = capturedMetaPayloads.length;
+      const resI = await axios.post(`${baseI}/api/jobcards/send-whatsapp-photos`, {
         jobCardId: jcI._id,
         photoIds: [jcI.photos[0]._id, jcI.photos[1]._id, jcI.photos[2]._id, jcI.photos[3]._id],
         phone: '919444444444',
         action: 'send_direct'
       }, { headers: { Authorization: `Bearer ${adminToken}` } });
-    } catch (e) {
-      assert.strictEqual(e.response?.status, 400);
-      assert.strictEqual(e.response?.data?.directTemplatePending, true);
-      pendingDirectBlocked = true;
+      assert.strictEqual(resI.status, 200);
+      assert.strictEqual(resI.data.success, true);
+      assert.strictEqual(resI.data.status, 'accepted');
+      assert.strictEqual(resI.data.acceptedCount, 4);
+      const directPayloads = capturedMetaPayloads.slice(beforePayloadsLen).filter(p => p.url.includes('/messages'));
+      assert.strictEqual(directPayloads.length, 4, 'Must dispatch all 4 photos directly via IMAGE-header template');
+      for (const dp of directPayloads) {
+        assert.strictEqual(dp.data.type, 'template');
+        assert.strictEqual(dp.data.template.name, 'mvss_vehicle_photo_direct');
+        assert.strictEqual(dp.data.template.components[0].type, 'header');
+        assert.strictEqual(dp.data.template.components[0].parameters[0].type, 'image');
+      }
+      console.log('✔ TEST I PASSED: All 4 photos sent immediately via IMAGE-header template without customer reply.\n');
+    } finally {
+      serverI.close();
     }
-    assert(pendingDirectBlocked, 'Pending mvss_vehicle_photo_direct must block send_direct');
-
-    // Approve mvss_vehicle_photo_direct and dispatch all 4 photos directly without reply
-    pendingTemplateMap.delete('mvss_vehicle_photo_direct');
-    dynamicTemplateMap.set('mvss_vehicle_photo_direct', {
-      name: 'mvss_vehicle_photo_direct',
-      language: 'en',
-      status: 'APPROVED',
-      headerFormat: 'IMAGE',
-      paramCount: 3
-    });
-    const beforePayloadsLen = capturedMetaPayloads.length;
-    const resI = await axios.post(`${baseUrl}/api/jobcards/send-whatsapp-photos`, {
-      jobCardId: jcI._id,
-      photoIds: [jcI.photos[0]._id, jcI.photos[1]._id, jcI.photos[2]._id, jcI.photos[3]._id],
-      phone: '919444444444',
-      action: 'send_direct'
-    }, { headers: { Authorization: `Bearer ${adminToken}` } });
-    assert.strictEqual(resI.status, 200);
-    assert.strictEqual(resI.data.success, true);
-    assert.strictEqual(resI.data.status, 'accepted');
-    assert.strictEqual(resI.data.acceptedCount, 4);
-    const directPayloads = capturedMetaPayloads.slice(beforePayloadsLen).filter(p => p.url.includes('/messages'));
-    assert.strictEqual(directPayloads.length, 4, 'Must dispatch all 4 photos directly via IMAGE-header template');
-    for (const dp of directPayloads) {
-      assert.strictEqual(dp.data.type, 'template');
-      assert.strictEqual(dp.data.template.name, 'mvss_vehicle_photo_direct');
-      assert.strictEqual(dp.data.template.components[0].type, 'header');
-      assert.strictEqual(dp.data.template.components[0].parameters[0].type, 'image');
-    }
-    console.log('✔ TEST I PASSED: All 4 photos sent immediately via IMAGE-header template without customer reply.\n');
 
     console.log('================================================================================');
     console.log('  ALL 9 TESTS (A - I) PASSED WITH 100% SUCCESS!');

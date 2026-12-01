@@ -1265,6 +1265,10 @@ async function handleSendWhatsappPhotos(req, res) {
       stage: 'VEHICLE_PHOTOS',
       jobCardNo: jobCardNumber,
       vehicleNumber,
+      ...(useDirectImageTemplate && directTemplateStatus?.templateName ? {
+        templateName: directTemplateStatus.templateName,
+        templateStatus: allSucceeded ? 'accepted' : (anySucceeded ? 'accepted' : 'failed')
+      } : {}),
       photoUrls: selectedPhotos.map(p => p.url),
       photoIds: selectedPhotos.map(p => String(p._id || p.publicId || p.url)),
       photoCount: selectedPhotos.length,
