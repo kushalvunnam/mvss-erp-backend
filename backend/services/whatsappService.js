@@ -1285,27 +1285,17 @@ const syncMetaTemplates = async (customAxios = axios) => {
         console.warn('[WhatsApp Meta Audit] META_WA_PHONE_NUMBER_ID is not configured.');
     }
 
-    // 2b. Direct Endpoint Diagnostics for Active Target Identifiers
+    // 2b. Minimal Direct Endpoint Check for Active Target WABA (rate-limit safe)
     auditReport.directDiagnostics = {};
     const targetWabaForDiag = configuredWabaId || OFFICIAL_WABA_ID;
-    const targetPhoneForDiag = phoneNumberId || OFFICIAL_PHONE_NUMBER_ID;
-    const testEndpoints = [
-        { key: 'configuredWaba_raw', url: `${GRAPH_API_BASE_URL}/${targetWabaForDiag}` },
-        { key: 'configuredWaba_metadata', url: `${GRAPH_API_BASE_URL}/${targetWabaForDiag}?metadata=1` },
+    const essentialEndpoints = [
         { key: 'configuredWaba_fields', url: `${GRAPH_API_BASE_URL}/${targetWabaForDiag}?fields=id,name,currency,timezone_id,message_template_namespace,account_review_status` },
         { key: 'configuredWaba_phone_numbers', url: `${GRAPH_API_BASE_URL}/${targetWabaForDiag}/phone_numbers?fields=id,display_phone_number,verified_name,quality_rating,status,code_verification_status,platform_type` },
-        { key: 'configuredWaba_templates', url: `${GRAPH_API_BASE_URL}/${targetWabaForDiag}/message_templates?fields=id,name,status,language,category&limit=100` },
-        { key: 'configuredWaba_subscribed_apps', url: `${GRAPH_API_BASE_URL}/${targetWabaForDiag}/subscribed_apps` },
-        { key: 'configuredWaba_assigned_users', url: `${GRAPH_API_BASE_URL}/${targetWabaForDiag}/assigned_users?fields=id,name,tasks` },
-        { key: 'targetPhone_raw', url: `${GRAPH_API_BASE_URL}/${targetPhoneForDiag}` },
-        { key: 'targetPhone_metadata', url: `${GRAPH_API_BASE_URL}/${targetPhoneForDiag}?metadata=1` },
-        { key: 'targetPhone_fields', url: `${GRAPH_API_BASE_URL}/${targetPhoneForDiag}?fields=id,display_phone_number,verified_name,code_verification_status,quality_rating,status,account_mode,platform_type` },
-        { key: 'me_assigned_wabas', url: `${GRAPH_API_BASE_URL}/me/assigned_whatsapp_business_accounts?fields=id,name,currency,timezone_id,message_template_namespace` },
-        { key: 'me_businesses', url: `${GRAPH_API_BASE_URL}/me/businesses?fields=id,name` },
-        { key: 'business_1983617422302091_owned_wabas', url: `${GRAPH_API_BASE_URL}/1983617422302091/owned_whatsapp_business_accounts?fields=id,name,message_template_namespace` }
+        { key: 'configuredWaba_subscribed_apps', url: `${GRAPH_API_BASE_URL}/${targetWabaForDiag}/subscribed_apps` }
     ];
 
-    for (const ep of testEndpoints) {
+    let rateLimited80008 = false;
+    for (const ep of essentialEndpoints) {
         try {
             const resp = await customAxios.get(ep.url, {
                 headers: { 'Authorization': `Bearer ${token}` },
@@ -1323,6 +1313,10 @@ const syncMetaTemplates = async (customAxios = axios) => {
                 message: errObj.message || err.message,
                 fbtrace_id: errObj.fbtrace_id
             };
+            if (errObj.code === 80008) {
+                rateLimited80008 = true;
+                break;
+            }
         }
     }
 
@@ -1346,11 +1340,13 @@ const syncMetaTemplates = async (customAxios = axios) => {
         }
     }
 
-    // 3. Discover Candidate WABAs via supported Meta Graph API flows and verify which one owns phoneNumberId
-    const candidateWabas = await discoverAccessibleWabas(customAxios, token, configuredWabaId);
+    // 3. Fallback: Discover Candidate WABAs ONLY if direct verification failed and not rate-limited (80008)
+    const candidateWabas = (!verifiedWaba && !rateLimited80008)
+        ? await discoverAccessibleWabas(customAxios, token, configuredWabaId)
+        : [];
     const candidatesChecked = [];
 
-    if (!verifiedWaba && candidateWabas.length > 0 && phoneNumberId) {
+    if (!verifiedWaba && !rateLimited80008 && candidateWabas.length > 0 && phoneNumberId) {
         console.log(`[WhatsApp Meta Audit] Verifying ${candidateWabas.length} candidate WABA(s) against Phone Number ID ${phoneNumberId}...`);
         for (const cand of candidateWabas) {
             const candSummary = {
@@ -1546,12 +1542,14 @@ const syncMetaTemplates = async (customAxios = axios) => {
             console.warn('[WhatsApp Meta Audit] Preserving static TEMPLATE_CONFIG baseline (en).');
         }
     } else {
-        let errorMsg = candidateWabas.length > 0 
-            ? `WABA verification failed: None of the ${candidateWabas.length} candidate WABA accounts own Phone Number ID ${phoneNumberId}`
-            : `WABA verification failed: No candidate WABAs could be discovered from token or configured ID ${configuredWabaId}`;
+        let errorMsg = rateLimited80008
+            ? `Meta Graph API temporary rate limit (Code 80008) on WABA ${configuredWabaId}. Cooldown required before re-syncing.`
+            : (candidateWabas.length > 0 
+                ? `WABA verification failed: None of the ${candidateWabas.length} candidate WABA accounts own Phone Number ID ${phoneNumberId}`
+                : `WABA verification failed: No candidate WABAs could be discovered from token or configured ID ${configuredWabaId}`);
         
-        const targetWabaDiag = auditReport.directDiagnostics?.['configuredWaba_raw'];
-        if (targetWabaDiag?.subcode === 2388339 || targetWabaDiag?.code === 100) {
+        const targetWabaDiag = auditReport.directDiagnostics?.['configuredWaba_fields'] || auditReport.directDiagnostics?.['configuredWaba_phone_numbers'];
+        if (!rateLimited80008 && (targetWabaDiag?.subcode === 2388339 || targetWabaDiag?.code === 100)) {
             auditReport.wabaVerification.assetAssignmentMissing = true;
             auditReport.wabaVerification.targetWabaId = configuredWabaId;
             auditReport.wabaVerification.requiredAction = `In Meta Business Settings -> Accounts -> WhatsApp Accounts -> select WABA ${configuredWabaId} -> click "Assign People / System Users" -> grant "Full Control"`;
