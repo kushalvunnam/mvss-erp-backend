@@ -2572,6 +2572,45 @@ const registerMissingTemplates = async (customAxios = axios) => {
     };
 };
 
+/**
+ * Subscribe the configured Meta App to receive webhook events (statuses & inbound messages)
+ * for the active WABA (e.g. 1185500474138946).
+ */
+const subscribeWebhookApp = async (customAxios = axios) => {
+    const token = process.env.META_WA_ACCESS_TOKEN;
+    const wabaId = getEffectiveWabaId();
+    if (!token || !wabaId) {
+        return { success: false, subscribed: false, error: 'Missing META_WA_ACCESS_TOKEN or WABA ID' };
+    }
+    try {
+        const subPost = await customAxios.post(
+            `${GRAPH_API_BASE_URL}/${wabaId}/subscribed_apps`,
+            {},
+            { headers: { 'Authorization': `Bearer ${token}` } }
+        );
+        const subCheck = await customAxios.get(
+            `${GRAPH_API_BASE_URL}/${wabaId}/subscribed_apps`,
+            { headers: { 'Authorization': `Bearer ${token}` } }
+        );
+        const apps = subCheck.data?.data || [];
+        return {
+            success: Boolean(subPost.data?.success) || apps.length > 0,
+            subscribed: apps.length > 0,
+            wabaId,
+            apps
+        };
+    } catch (err) {
+        const details = getMetaErrorDetails(err);
+        return {
+            success: false,
+            subscribed: false,
+            wabaId,
+            error: details.formatted,
+            details
+        };
+    }
+};
+
 module.exports = {
     sendTemplateMessage,
     sendDocumentMessage,
@@ -2581,6 +2620,7 @@ module.exports = {
     maskPhoneNumber,
     validateCustomerContact,
     syncMetaTemplates,
+    subscribeWebhookApp,
     createDocumentTemplate,
     registerMissingTemplates,
     getMetaErrorDetails,

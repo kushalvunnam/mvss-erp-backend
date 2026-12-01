@@ -4,16 +4,22 @@ const router = express.Router();
 const WhatsAppLog = require('../models/WhatsAppLog');
 const Customer = require('../models/Customer');
 const { auth, restrictTo } = require('../middleware/auth');
-const { sendTemplateMessage, syncMetaTemplates, maskPhoneNumber, createDocumentTemplate, getAutomationStatus, setAutomationEnabled, isAutomationEnabled, getEffectiveWabaId, getEffectivePhoneNumberId } = require('../services/whatsappService');
+const { sendTemplateMessage, syncMetaTemplates, subscribeWebhookApp, maskPhoneNumber, createDocumentTemplate, getAutomationStatus, setAutomationEnabled, isAutomationEnabled, getEffectiveWabaId, getEffectivePhoneNumberId } = require('../services/whatsappService');
 const { handleInboundFeedbackReply } = require('../services/feedbackReminderService');
 const { handleInboundEstimateReply } = require('../services/estimateApprovalService');
 
-// Automatically run startup Meta audit & template synchronization
+// Automatically run startup Meta audit, webhook subscription check, & template synchronization
 if (process.env.META_WA_ACCESS_TOKEN && (process.env.META_WA_PHONE_NUMBER_ID || process.env.META_WA_BUSINESS_ACCOUNT_ID)) {
-    setTimeout(() => {
-        syncMetaTemplates().catch(err => {
+    setTimeout(async () => {
+        try {
+            const audit = await syncMetaTemplates();
+            if (audit?.wabaVerification?.verified && audit?.webhookSubscription?.subscribed === false) {
+                const subRes = await subscribeWebhookApp();
+                console.log('[WhatsApp] Startup WABA webhook auto-subscribe result:', JSON.stringify(subRes));
+            }
+        } catch (err) {
             console.warn('[WhatsApp] Startup Meta sync warning:', err.message);
-        });
+        }
     }, 2000);
 }
 
@@ -974,6 +980,20 @@ router.post('/register-missing-templates', auth, restrictTo('Admin', 'Super Admi
     } catch (err) {
         console.error('[WhatsApp] register-missing-templates error:', err);
         return res.status(500).json({ error: err.message || 'Failed to register missing templates' });
+    }
+});
+
+// Subscribe the Meta App to the verified WABA's webhook events
+router.post('/subscribe-webhook', auth, restrictTo('Admin', 'Super Admin'), async (req, res) => {
+    try {
+        const result = await subscribeWebhookApp();
+        if (result.success) {
+            return res.json(result);
+        }
+        return res.status(400).json(result);
+    } catch (err) {
+        console.error('[WhatsApp] subscribe-webhook error:', err);
+        return res.status(500).json({ success: false, error: err.message });
     }
 });
 
