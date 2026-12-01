@@ -3,9 +3,9 @@ const crypto = require('crypto');
 const WhatsAppLog = require('../models/WhatsAppLog');
 
 // Official Meta WhatsApp Business Account & Sender configuration
-// Sender: +91 91771 77509 | Phone Number ID: 1435390016330145 | WABA ID: 4778078332414981
-const OFFICIAL_PHONE_NUMBER_ID = '1435390016330145';
-const OFFICIAL_WABA_ID = '4778078332414981';
+// Sender: +91 91771 77509 | Phone Number ID: 1372086429332074 | WABA ID: 1185500474138946
+const OFFICIAL_PHONE_NUMBER_ID = '1372086429332074';
+const OFFICIAL_WABA_ID = '1185500474138946';
 const OFFICIAL_SENDER_PHONE = '919177177509';
 
 let resolvedVerifiedWabaId = null;
@@ -24,7 +24,7 @@ let phoneConnectionState = {
 
 const getEffectivePhoneNumberId = () => {
     const envId = process.env.META_WA_PHONE_NUMBER_ID;
-    if (!envId || envId === '1391083524077434' || envId === '1446113211917959') {
+    if (!envId || envId === '1391083524077434' || envId === '1446113211917959' || envId === '1435390016330145') {
         return OFFICIAL_PHONE_NUMBER_ID;
     }
     return envId;
@@ -33,7 +33,7 @@ const getEffectivePhoneNumberId = () => {
 const getEffectiveWabaId = () => {
     if (resolvedVerifiedWabaId) return resolvedVerifiedWabaId;
     const envWaba = process.env.META_WA_BUSINESS_ACCOUNT_ID;
-    if (!envWaba || envWaba === '10705793426461923' || envWaba === '1070579342641923' || envWaba === '1718873676471685' || envWaba === '2021254895254703') {
+    if (!envWaba || envWaba === '10705793426461923' || envWaba === '1070579342641923' || envWaba === '1718873676471685' || envWaba === '2021254895254703' || envWaba === '4778078332414981') {
         return OFFICIAL_WABA_ID;
     }
     return envWaba;
@@ -955,7 +955,7 @@ const verifyWebhookSignature = (rawBody, signatureHeader) => {
 
 /**
  * Checks the live Meta approval status of the vehicle photo re-engagement template
- * (mvss_vehicle_photos_available) under official WABA 4778078332414981.
+ * (mvss_vehicle_photos_available) under official WABA 1185500474138946.
  */
 const getPhotoTemplateStatus = () => {
     const photoTemplateName = process.env.META_WA_PHOTO_TEMPLATE || 'mvss_vehicle_photos_available';
@@ -1099,14 +1099,9 @@ const discoverAccessibleWabas = async (customAxios, token, configuredBusinessOrW
     const candidateBizIds = new Set();
     if (configuredBusinessOrWabaId) candidateBizIds.add(String(configuredBusinessOrWabaId).trim());
     if (process.env.META_WA_BUSINESS_ACCOUNT_ID) candidateBizIds.add(String(process.env.META_WA_BUSINESS_ACCOUNT_ID).trim());
-    candidateBizIds.add('4778078332414981'); // Verified WABA / Messaging Account ID
-    candidateBizIds.add('1718873676471685'); // Candidate WABA ID from Meta Business Settings URL
-    candidateBizIds.add('2412447699508324'); // Candidate account from WhatsApp Manager dropdown
-    candidateBizIds.add('1125158346955074'); // Candidate account from WhatsApp Manager dropdown
-    candidateBizIds.add('1847113829838550'); // Candidate account from WhatsApp Manager dropdown
+    candidateBizIds.add(OFFICIAL_WABA_ID); // Active Official WABA ID (1185500474138946)
     candidateBizIds.add('1070579342641923'); // Old WABA account (owning +91 76748 19765)
     candidateBizIds.add('1983617422302091'); // MVSS Automobiles Meta Business Portfolio ID from WhatsApp Manager
-    candidateBizIds.add('3953189031490997'); // Exact WABA asset_id from WhatsApp Manager URL
 
     for (const bizId of candidateBizIds) {
         let nodeType = null;
@@ -1136,7 +1131,7 @@ const discoverAccessibleWabas = async (customAxios, token, configuredBusinessOrW
             });
         } else {
             // Other or unverified node: check if directly acts as WABA or business portfolio
-            if (nodeData?.id) {
+            if (nodeData?.id || bizId === OFFICIAL_WABA_ID || bizId === configuredBusinessOrWabaId) {
                 candidates.set(bizId, {
                     id: bizId,
                     name: nodeData?.name || `Candidate Account (${bizId})`,
@@ -1290,30 +1285,24 @@ const syncMetaTemplates = async (customAxios = axios) => {
         console.warn('[WhatsApp Meta Audit] META_WA_PHONE_NUMBER_ID is not configured.');
     }
 
-    // 2b. Direct Endpoint Diagnostics for Target Identifiers
+    // 2b. Direct Endpoint Diagnostics for Active Target Identifiers
     auditReport.directDiagnostics = {};
+    const targetWabaForDiag = configuredWabaId || OFFICIAL_WABA_ID;
+    const targetPhoneForDiag = phoneNumberId || OFFICIAL_PHONE_NUMBER_ID;
     const testEndpoints = [
-        { key: 'waba_4778078332414981_raw', url: `${GRAPH_API_BASE_URL}/4778078332414981` },
-        { key: 'waba_4778078332414981_metadata', url: `${GRAPH_API_BASE_URL}/4778078332414981?metadata=1` },
-        { key: 'waba_4778078332414981_fields', url: `${GRAPH_API_BASE_URL}/4778078332414981?fields=id,name,currency,timezone_id,message_template_namespace` },
-        { key: 'waba_4778078332414981_phone_numbers', url: `${GRAPH_API_BASE_URL}/4778078332414981/phone_numbers?fields=id,display_phone_number,verified_name,quality_rating` },
-        { key: 'waba_4778078332414981_templates', url: `${GRAPH_API_BASE_URL}/4778078332414981/message_templates?fields=id,name,status,language&limit=50` },
-        { key: 'targetPhone_1435390016330145_raw', url: `${GRAPH_API_BASE_URL}/1435390016330145` },
-        { key: 'targetPhone_1435390016330145_metadata', url: `${GRAPH_API_BASE_URL}/1435390016330145?metadata=1` },
-        { key: 'targetPhone_1435390016330145_fields', url: `${GRAPH_API_BASE_URL}/1435390016330145?fields=id,display_phone_number,verified_name,code_verification_status,quality_rating,status,account_mode` },
-        { key: 'candidate_2412447699508324_basic', url: `${GRAPH_API_BASE_URL}/2412447699508324?fields=id,name,timezone_id,message_template_namespace` },
-        { key: 'candidate_2412447699508324_phone_numbers', url: `${GRAPH_API_BASE_URL}/2412447699508324/phone_numbers?fields=id,display_phone_number,verified_name` },
-        { key: 'candidate_1125158346955074_basic', url: `${GRAPH_API_BASE_URL}/1125158346955074?fields=id,name,timezone_id,message_template_namespace` },
-        { key: 'candidate_1125158346955074_phone_numbers', url: `${GRAPH_API_BASE_URL}/1125158346955074/phone_numbers?fields=id,display_phone_number,verified_name` },
-        { key: 'candidate_1847113829838550_basic', url: `${GRAPH_API_BASE_URL}/1847113829838550?fields=id,name,timezone_id,message_template_namespace` },
-        { key: 'candidate_1847113829838550_phone_numbers', url: `${GRAPH_API_BASE_URL}/1847113829838550/phone_numbers?fields=id,display_phone_number,verified_name` },
-        { key: 'oldWaba_1070579342641923_templates', url: `${GRAPH_API_BASE_URL}/1070579342641923/message_templates?fields=id,name,status,language&limit=50` },
-        { key: 'targetWaba_1718873676471685_raw', url: `${GRAPH_API_BASE_URL}/1718873676471685` },
+        { key: 'configuredWaba_raw', url: `${GRAPH_API_BASE_URL}/${targetWabaForDiag}` },
+        { key: 'configuredWaba_metadata', url: `${GRAPH_API_BASE_URL}/${targetWabaForDiag}?metadata=1` },
+        { key: 'configuredWaba_fields', url: `${GRAPH_API_BASE_URL}/${targetWabaForDiag}?fields=id,name,currency,timezone_id,message_template_namespace,account_review_status` },
+        { key: 'configuredWaba_phone_numbers', url: `${GRAPH_API_BASE_URL}/${targetWabaForDiag}/phone_numbers?fields=id,display_phone_number,verified_name,quality_rating,status,code_verification_status,platform_type` },
+        { key: 'configuredWaba_templates', url: `${GRAPH_API_BASE_URL}/${targetWabaForDiag}/message_templates?fields=id,name,status,language,category&limit=100` },
+        { key: 'configuredWaba_subscribed_apps', url: `${GRAPH_API_BASE_URL}/${targetWabaForDiag}/subscribed_apps` },
+        { key: 'configuredWaba_assigned_users', url: `${GRAPH_API_BASE_URL}/${targetWabaForDiag}/assigned_users?fields=id,name,tasks` },
+        { key: 'targetPhone_raw', url: `${GRAPH_API_BASE_URL}/${targetPhoneForDiag}` },
+        { key: 'targetPhone_metadata', url: `${GRAPH_API_BASE_URL}/${targetPhoneForDiag}?metadata=1` },
+        { key: 'targetPhone_fields', url: `${GRAPH_API_BASE_URL}/${targetPhoneForDiag}?fields=id,display_phone_number,verified_name,code_verification_status,quality_rating,status,account_mode,platform_type` },
         { key: 'me_assigned_wabas', url: `${GRAPH_API_BASE_URL}/me/assigned_whatsapp_business_accounts?fields=id,name,currency,timezone_id,message_template_namespace` },
-        { key: 'me_owned_wabas', url: `${GRAPH_API_BASE_URL}/me/owned_whatsapp_business_accounts?fields=id,name` },
         { key: 'me_businesses', url: `${GRAPH_API_BASE_URL}/me/businesses?fields=id,name` },
-        { key: 'business_1983617422302091_owned_wabas', url: `${GRAPH_API_BASE_URL}/1983617422302091/owned_whatsapp_business_accounts?fields=id,name,message_template_namespace` },
-        { key: 'business_1983617422302091_client_wabas', url: `${GRAPH_API_BASE_URL}/1983617422302091/client_whatsapp_business_accounts?fields=id,name,message_template_namespace` }
+        { key: 'business_1983617422302091_owned_wabas', url: `${GRAPH_API_BASE_URL}/1983617422302091/owned_whatsapp_business_accounts?fields=id,name,message_template_namespace` }
     ];
 
     for (const ep of testEndpoints) {
@@ -1339,38 +1328,21 @@ const syncMetaTemplates = async (customAxios = axios) => {
 
     let verifiedWaba = null;
 
-    // Check if target WABA 4778078332414981 directly returned phone numbers that include phoneNumberId
-    const waba4778DirectPhones = auditReport.directDiagnostics['waba_4778078332414981_phone_numbers']?.data?.data;
-    if (Array.isArray(waba4778DirectPhones)) {
-        console.log(`[WhatsApp Meta Audit] Direct target WABA 4778078332414981 phone list: ${waba4778DirectPhones.map(p => `${p.id} (${p.display_phone_number})`).join(', ') || 'none'}`);
-        const matched = waba4778DirectPhones.find(p => p.id === phoneNumberId);
+    // Check if target WABA directly returned phone numbers that include phoneNumberId
+    const directWabaPhones = auditReport.directDiagnostics['configuredWaba_phone_numbers']?.data?.data;
+    if (Array.isArray(directWabaPhones)) {
+        console.log(`[WhatsApp Meta Audit] Direct target WABA ${targetWabaForDiag} phone list: ${directWabaPhones.map(p => `${p.id} (${p.display_phone_number})`).join(', ') || 'none'}`);
+        const matched = directWabaPhones.find(p => p.id === phoneNumberId);
         if (matched) {
+            const wabaBasic = auditReport.directDiagnostics['configuredWaba_fields']?.data;
             verifiedWaba = {
-                id: '4778078332414981',
-                name: 'MVSS Automobiles',
-                source: 'direct_waba_4778078332414981',
+                id: targetWabaForDiag,
+                name: wabaBasic?.name || 'MVSS Automobiles',
+                source: `direct_waba_${targetWabaForDiag}`,
                 matchedPhone: matched
             };
-            resolvedVerifiedWabaId = '4778078332414981';
-            console.log(`[WhatsApp Meta Audit] MATCH CONFIRMED via direct WABA check: WABA ID 4778078332414981 owns Phone Number ID ${phoneNumberId} (${matched.display_phone_number || 'N/A'})`);
-        }
-    }
-
-    // Check if secondary candidate WABA 1718873676471685 directly returned phone numbers that include phoneNumberId
-    if (!verifiedWaba) {
-        const waba1718DirectPhones = auditReport.directDiagnostics['targetWaba_1718873676471685_phone_numbers']?.data?.data;
-        if (Array.isArray(waba1718DirectPhones)) {
-            const matched = waba1718DirectPhones.find(p => p.id === phoneNumberId);
-            if (matched) {
-                verifiedWaba = {
-                    id: '1718873676471685',
-                    name: 'MVSS Automobiles (WABA 1718873676471685)',
-                    source: 'direct_waba_1718873676471685',
-                    matchedPhone: matched
-                };
-                resolvedVerifiedWabaId = '1718873676471685';
-                console.log(`[WhatsApp Meta Audit] MATCH CONFIRMED via direct WABA check: WABA ID 1718873676471685 owns Phone Number ID ${phoneNumberId} (${matched.display_phone_number || 'N/A'})`);
-            }
+            resolvedVerifiedWabaId = targetWabaForDiag;
+            console.log(`[WhatsApp Meta Audit] MATCH CONFIRMED via direct WABA check: WABA ID ${targetWabaForDiag} owns Phone Number ID ${phoneNumberId} (${matched.display_phone_number || 'N/A'})`);
         }
     }
 
@@ -1434,6 +1406,23 @@ const syncMetaTemplates = async (customAxios = axios) => {
         auditReport.wabaVerification.isWaba = true;
         auditReport.wabaVerification.resolvedWabaId = verifiedWaba.id;
         auditReport.wabaVerification.wabaName = verifiedWaba.name;
+
+        const directSub = auditReport.directDiagnostics?.['configuredWaba_subscribed_apps'];
+        if (verifiedWaba.id === targetWabaForDiag && directSub) {
+            auditReport.webhookSubscription = directSub.success
+                ? { checked: true, subscribed: Array.isArray(directSub.data?.data) && directSub.data.data.length > 0, apps: directSub.data?.data || [] }
+                : { checked: true, subscribed: false, error: directSub.message || 'Failed to inspect subscribed_apps' };
+        } else {
+            try {
+                const subRes = await customAxios.get(`${GRAPH_API_BASE_URL}/${verifiedWaba.id}/subscribed_apps`, {
+                    headers: { 'Authorization': `Bearer ${token}` }
+                });
+                const apps = subRes.data?.data || [];
+                auditReport.webhookSubscription = { checked: true, subscribed: apps.length > 0, apps };
+            } catch (subErr) {
+                auditReport.webhookSubscription = { checked: true, subscribed: false, error: getMetaErrorDetails(subErr).formatted };
+            }
+        }
 
         // Fetch Message Templates using the verified WABA ID
         try {
@@ -1561,13 +1550,12 @@ const syncMetaTemplates = async (customAxios = axios) => {
             ? `WABA verification failed: None of the ${candidateWabas.length} candidate WABA accounts own Phone Number ID ${phoneNumberId}`
             : `WABA verification failed: No candidate WABAs could be discovered from token or configured ID ${configuredWabaId}`;
         
-        const waba1718Diag = auditReport.directDiagnostics?.['targetWaba_1718873676471685_raw'];
-        if (waba1718Diag?.subcode === 2388339 || waba1718Diag?.code === 100) {
+        const targetWabaDiag = auditReport.directDiagnostics?.['configuredWaba_raw'];
+        if (targetWabaDiag?.subcode === 2388339 || targetWabaDiag?.code === 100) {
             auditReport.wabaVerification.assetAssignmentMissing = true;
-            auditReport.wabaVerification.targetWabaId = '1718873676471685';
-            auditReport.wabaVerification.systemUserId = '122113813605505849';
-            auditReport.wabaVerification.requiredAction = 'In Meta Business Settings -> Accounts -> WhatsApp Accounts -> select WABA 1718873676471685 -> click "Assign People / System Users" -> select System User "Employee" and grant "Full Control"';
-            errorMsg = `WABA verification pending: Target WABA 1718873676471685 requires System User asset assignment in Meta Business Settings (Meta Code 100, Subcode 2388339). None of the other candidate WABA accounts own Phone Number ID ${phoneNumberId}.`;
+            auditReport.wabaVerification.targetWabaId = configuredWabaId;
+            auditReport.wabaVerification.requiredAction = `In Meta Business Settings -> Accounts -> WhatsApp Accounts -> select WABA ${configuredWabaId} -> click "Assign People / System Users" -> grant "Full Control"`;
+            errorMsg = `WABA verification pending: Target WABA ${configuredWabaId} returned Meta error Code ${targetWabaDiag.code}${targetWabaDiag.subcode ? `, Subcode ${targetWabaDiag.subcode}` : ''} (${targetWabaDiag.message || 'missing asset permissions'}). None of the discovered WABA accounts own Phone Number ID ${phoneNumberId}.`;
         }
         
         auditReport.wabaVerification.verified = false;

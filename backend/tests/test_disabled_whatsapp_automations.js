@@ -12,8 +12,8 @@ try { dns.setServers(['8.8.8.8', '1.1.1.1']); } catch (e) {}
 dotenv.config({ path: path.join(__dirname, '../.env') });
 
 process.env.META_WA_ACCESS_TOKEN = process.env.META_WA_ACCESS_TOKEN || 'mock_token_for_disabled_test';
-process.env.META_WA_PHONE_NUMBER_ID = '1435390016330145';
-process.env.META_WA_BUSINESS_ACCOUNT_ID = '4778078332414981';
+process.env.META_WA_PHONE_NUMBER_ID = '1372086429332074';
+process.env.META_WA_BUSINESS_ACCOUNT_ID = '1185500474138946';
 process.env.WHATSAPP_BUSINESS_PHONE = '919177177509';
 
 const {

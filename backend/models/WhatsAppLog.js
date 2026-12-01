@@ -39,7 +39,7 @@ const whatsappLogSchema = new mongoose.Schema({
   },
   phoneNumberId: {
     type: String,
-    default: '1435390016330145'
+    default: '1372086429332074'
   },
   direction: {
     type: String,

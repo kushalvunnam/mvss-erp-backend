@@ -1,7 +1,7 @@
 const assert = require('assert');
 process.env.META_WA_ACCESS_TOKEN = 'mock_valid_token_xyz';
-process.env.META_WA_PHONE_NUMBER_ID = '1435390016330145';
-process.env.META_WA_BUSINESS_ACCOUNT_ID = '4778078332414981';
+process.env.META_WA_PHONE_NUMBER_ID = '1372086429332074';
+process.env.META_WA_BUSINESS_ACCOUNT_ID = '1185500474138946';
 process.env.WHATSAPP_BUSINESS_PHONE = '919177177509';
 
 const {
@@ -110,10 +110,10 @@ async function runTests() {
                     }
                 };
             }
-            if (url.includes('/1435390016330145') && !url.includes('/phone_numbers')) {
+            if (url.includes('/1372086429332074') && !url.includes('/phone_numbers')) {
                 return {
                     data: {
-                        id: '1435390016330145',
+                        id: '1372086429332074',
                         display_phone_number: '+91 91771 77509',
                         verified_name: 'MVSS Automobiles',
                         code_verification_status: 'VERIFIED',
@@ -121,11 +121,11 @@ async function runTests() {
                     }
                 };
             }
-            if (url.includes('/4778078332414981/phone_numbers')) {
+            if (url.includes('/1185500474138946/phone_numbers')) {
                 return {
                     data: {
                         data: [
-                            { id: '1435390016330145', display_phone_number: '+91 91771 77509', verified_name: 'MVSS Automobiles' }
+                            { id: '1372086429332074', display_phone_number: '+91 91771 77509', verified_name: 'MVSS Automobiles' }
                         ]
                     }
                 };

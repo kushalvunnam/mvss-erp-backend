@@ -8,8 +8,8 @@ const jwt = require('jsonwebtoken');
 
 // Ensure test environment variables
 process.env.META_WA_ACCESS_TOKEN = process.env.META_WA_ACCESS_TOKEN || 'mock_test_token_wa_photo_123';
-process.env.META_WA_PHONE_NUMBER_ID = '1435390016330145';
-process.env.META_WA_BUSINESS_ACCOUNT_ID = '4778078332414981';
+process.env.META_WA_PHONE_NUMBER_ID = '1372086429332074';
+process.env.META_WA_BUSINESS_ACCOUNT_ID = '1185500474138946';
 process.env.WHATSAPP_BUSINESS_PHONE = '919177177509';
 process.env.JWT_SECRET = 'autoworkshop_secret_key_123';
 process.env.META_WA_APP_SECRET = 'test_app_secret_for_webhook_hmac';
@@ -86,7 +86,7 @@ axios.get = async function(url, config) {
         status: 200,
         data: {
           data: [{
-            id: '1435390016330145',
+            id: '1372086429332074',
             display_phone_number: '+91 91771 77509',
             verified_name: 'MVSS Automobiles',
             code_verification_status: 'VERIFIED',
@@ -130,7 +130,7 @@ axios.get = async function(url, config) {
     return {
       status: 200,
       data: {
-        id: '4778078332414981',
+        id: '1185500474138946',
         name: 'MVSS Automobiles',
         display_phone_number: '+91 91771 77509',
         verified_name: 'MVSS Automobiles',
@@ -430,9 +430,9 @@ async function runTestSuite() {
 
   // Verify Sender & WABA configuration
   assert.strictEqual(getEffectiveSenderPhone(), '919177177509', 'Sender must be official 919177177509');
-  assert.strictEqual(getEffectivePhoneNumberId(), '1435390016330145', 'Phone Number ID must be 1435390016330145');
-  assert.strictEqual(getEffectiveWabaId(), '4778078332414981', 'WABA ID must be 4778078332414981');
-  console.log('✔ Official Sender (+91 91771 77509), Phone ID (1435390016330145), and WABA (4778078332414981) verified.\n');
+  assert.strictEqual(getEffectivePhoneNumberId(), '1372086429332074', 'Phone Number ID must be 1372086429332074');
+  assert.strictEqual(getEffectiveWabaId(), '1185500474138946', 'WABA ID must be 1185500474138946');
+  console.log('✔ Official Sender (+91 91771 77509), Phone ID (1372086429332074), and WABA (1185500474138946) verified.\n');
 
   // Start test server on local port
   const server = await new Promise(resolve => {
@@ -492,7 +492,7 @@ async function runTestSuite() {
       entry: [{
         changes: [{
           value: {
-            metadata: { phone_number_id: '1435390016330145' },
+            metadata: { phone_number_id: '1372086429332074' },
             statuses: [{
               id: queueEntryA.templateMessageId,
               status: 'delivered',
@@ -600,7 +600,7 @@ async function runTestSuite() {
       entry: [{
         changes: [{
           value: {
-            metadata: { phone_number_id: '1435390016330145', display_phone_number: '+91 91771 77509' },
+            metadata: { phone_number_id: '1372086429332074', display_phone_number: '+91 91771 77509' },
             messages: [{
               id: incomingMsgIdC,
               from: '919908128479',
@@ -632,7 +632,7 @@ async function runTestSuite() {
       entry: [{
         changes: [{
           value: {
-            metadata: { phone_number_id: '1435390016330145', display_phone_number: '+91 91771 77509' },
+            metadata: { phone_number_id: '1372086429332074', display_phone_number: '+91 91771 77509' },
             statuses: [{
               id: photoWamidC,
               status: 'delivered',
@@ -677,7 +677,7 @@ async function runTestSuite() {
       entry: [{
         changes: [{
           value: {
-            metadata: { phone_number_id: '1435390016330145', display_phone_number: '+91 91771 77509' },
+            metadata: { phone_number_id: '1372086429332074', display_phone_number: '+91 91771 77509' },
             messages: [{
               id: incomingMsgIdD,
               from: '919963135676',
@@ -702,7 +702,7 @@ async function runTestSuite() {
       entry: [{
         changes: [{
           value: {
-            metadata: { phone_number_id: '1435390016330145' },
+            metadata: { phone_number_id: '1372086429332074' },
             statuses: [
               { id: wamidsD[0], status: 'delivered', timestamp: String(Math.floor(Date.now() / 1000)) },
               { id: wamidsD[1], status: 'delivered', timestamp: String(Math.floor(Date.now() / 1000)) },
@@ -726,7 +726,7 @@ async function runTestSuite() {
       entry: [{
         changes: [{
           value: {
-            metadata: { phone_number_id: '1435390016330145' },
+            metadata: { phone_number_id: '1372086429332074' },
             statuses: [
               { id: wamidsD[3], status: 'delivered', timestamp: String(Math.floor(Date.now() / 1000)) }
             ]
@@ -750,7 +750,7 @@ async function runTestSuite() {
       entry: [{
         changes: [{
           value: {
-            metadata: { phone_number_id: '1435390016330145' },
+            metadata: { phone_number_id: '1372086429332074' },
             messages: [{
               id: incomingMsgIdD,
               from: '919963135676',
@@ -807,7 +807,7 @@ async function runTestSuite() {
     const wamidF1 = partialSendRes.data.results[0].messageId;
     await postSignedWebhook(baseUrl, {
       object: 'whatsapp_business_account',
-      entry: [{ changes: [{ value: { metadata: { phone_number_id: '1435390016330145' }, statuses: [{ id: wamidF1, status: 'delivered', timestamp: String(Math.floor(Date.now() / 1000)) }] } }] }]
+      entry: [{ changes: [{ value: { metadata: { phone_number_id: '1372086429332074' }, statuses: [{ id: wamidF1, status: 'delivered', timestamp: String(Math.floor(Date.now() / 1000)) }] } }] }]
     });
 
     // Restore missing GridFS file and retry ONLY the failed photo ID
@@ -870,7 +870,7 @@ async function runTestSuite() {
       entry: [{
         changes: [{
           value: {
-            metadata: { phone_number_id: '1435390016330145' },
+            metadata: { phone_number_id: '1372086429332074' },
             messages: [{
               id: `wamid.INBOUND_G2_${Date.now()}`,
               from: '919222222222',
@@ -922,7 +922,7 @@ async function runTestSuite() {
         entry: [{
           changes: [{
             value: {
-              metadata: { phone_number_id: '1435390016330145' },
+              metadata: { phone_number_id: '1372086429332074' },
               messages: [{
                 id: `wamid.INBOUND_H_${Date.now()}`,
                 from: '919333333333',

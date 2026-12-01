@@ -346,7 +346,7 @@ router.post('/webhook', async (req, res) => {
                                         recipientName,
                                         recipientPhone: fromPhone,
                                         senderPhone: metadataDisplayPhone || '919177177509',
-                                        phoneNumberId: metadataPhoneId || '1435390016330145',
+                                        phoneNumberId: metadataPhoneId || '1372086429332074',
                                         messageType: 'text',
                                         direction: 'inbound',
                                         status: 'delivered',
@@ -670,61 +670,32 @@ router.get('/deep-audit', auth, restrictTo('Admin', 'Super Admin'), async (req, 
         audit.meAssignedWabas = await safeGet('https://graph.facebook.com/v22.0/me/assigned_whatsapp_business_accounts?fields=id,name');
         audit.meWabas = await safeGet('https://graph.facebook.com/v22.0/me/whatsapp_business_accounts?fields=id,name');
 
-        // 4. Introspect 4778078332414981 (Candidate Messaging Account ID)
-        audit.targetAccount_4778078332414981 = {
-            metadata: await safeGet('https://graph.facebook.com/v22.0/4778078332414981?metadata=1'),
-            basic: await safeGet('https://graph.facebook.com/v22.0/4778078332414981?fields=id,name,currency,timezone_id,account_mode'),
-            phoneNumbers: await safeGet('https://graph.facebook.com/v22.0/4778078332414981/phone_numbers?fields=id,display_phone_number,verified_name,quality_rating'),
-            templates: await safeGet('https://graph.facebook.com/v22.0/4778078332414981/message_templates?fields=id,name,status,language&limit=10'),
-            ownedWabas: await safeGet('https://graph.facebook.com/v22.0/4778078332414981/owned_whatsapp_business_accounts?fields=id,name'),
-            clientWabas: await safeGet('https://graph.facebook.com/v22.0/4778078332414981/client_whatsapp_business_accounts?fields=id,name')
+        const activeWabaId = whatsappService.getEffectiveWabaId();
+        const activePhoneId = whatsappService.getEffectivePhoneNumberId();
+
+        // 4. Introspect Active Configured WABA (e.g. 1185500474138946)
+        audit.activeWaba = {
+            wabaId: activeWabaId,
+            metadata: await safeGet(`https://graph.facebook.com/v22.0/${activeWabaId}?metadata=1`),
+            basic: await safeGet(`https://graph.facebook.com/v22.0/${activeWabaId}?fields=id,name,currency,timezone_id,account_review_status,message_template_namespace`),
+            phoneNumbers: await safeGet(`https://graph.facebook.com/v22.0/${activeWabaId}/phone_numbers?fields=id,display_phone_number,verified_name,quality_rating,status,code_verification_status,platform_type`),
+            templates: await safeGet(`https://graph.facebook.com/v22.0/${activeWabaId}/message_templates?fields=id,name,status,language,category,components&limit=100`),
+            assignedUsers: await safeGet(`https://graph.facebook.com/v22.0/${activeWabaId}/assigned_users?fields=id,name,tasks`),
+            subscribedApps: await safeGet(`https://graph.facebook.com/v22.0/${activeWabaId}/subscribed_apps`)
         };
 
-        // 4b. Introspect 1718873676471685 (Candidate WABA ID from Meta Business Settings URL)
-        audit.targetWaba_1718873676471685 = {
-            metadata: await safeGet('https://graph.facebook.com/v22.0/1718873676471685?metadata=1'),
-            basic: await safeGet('https://graph.facebook.com/v22.0/1718873676471685?fields=id,name,currency,timezone_id,account_mode,message_template_namespace'),
-            phoneNumbers: await safeGet('https://graph.facebook.com/v22.0/1718873676471685/phone_numbers?fields=id,display_phone_number,verified_name,quality_rating'),
-            templates: await safeGet('https://graph.facebook.com/v22.0/1718873676471685/message_templates?fields=id,name,status,language,components&limit=50'),
-            assignedUsers: await safeGet('https://graph.facebook.com/v22.0/1718873676471685/assigned_users?fields=id,name,tasks'),
-            subscribedApps: await safeGet('https://graph.facebook.com/v22.0/1718873676471685/subscribed_apps')
+        // 5. Introspect Active Configured Phone Number ID (e.g. 1372086429332074)
+        audit.activePhone = {
+            phoneNumberId: activePhoneId,
+            metadata: await safeGet(`https://graph.facebook.com/v22.0/${activePhoneId}?metadata=1`),
+            basic: await safeGet(`https://graph.facebook.com/v22.0/${activePhoneId}?fields=id,display_phone_number,verified_name,code_verification_status,quality_rating,status,account_mode,name_status,new_name_status,platform_type,throughput`)
         };
 
-        // 5. Introspect 1435390016330145 (Phone Number ID)
-        audit.targetPhone_1435390016330145 = {
-            metadata: await safeGet('https://graph.facebook.com/v22.0/1435390016330145?metadata=1'),
-            basic: await safeGet('https://graph.facebook.com/v22.0/1435390016330145?fields=id,display_phone_number,verified_name,code_verification_status,quality_rating,status,account_mode,name_status,new_name_status')
-        };
-
-        // 6. Introspect other known candidate IDs from Meta Business Settings & WhatsApp Manager
-        audit.otherCandidates = {
-            id_2412447699508324: {
-                basic: await safeGet('https://graph.facebook.com/v22.0/2412447699508324?fields=id,name,timezone_id,message_template_namespace'),
-                phones: await safeGet('https://graph.facebook.com/v22.0/2412447699508324/phone_numbers?fields=id,display_phone_number,verified_name')
-            },
-            id_1125158346955074: {
-                basic: await safeGet('https://graph.facebook.com/v22.0/1125158346955074?fields=id,name,timezone_id,message_template_namespace'),
-                phones: await safeGet('https://graph.facebook.com/v22.0/1125158346955074/phone_numbers?fields=id,display_phone_number,verified_name')
-            },
-            id_1847113829838550: {
-                basic: await safeGet('https://graph.facebook.com/v22.0/1847113829838550?fields=id,name,timezone_id,message_template_namespace'),
-                phones: await safeGet('https://graph.facebook.com/v22.0/1847113829838550/phone_numbers?fields=id,display_phone_number,verified_name')
-            },
-            id_1070579342641923: {
-                phones: await safeGet('https://graph.facebook.com/v22.0/1070579342641923/phone_numbers?fields=id,display_phone_number,verified_name'),
-                templates: await safeGet('https://graph.facebook.com/v22.0/1070579342641923/message_templates?fields=id,name,status,language&limit=50')
-            },
+        // 6. Legacy / Business Portfolio reference checks
+        audit.businessPortfolios = {
             id_1983617422302091: {
                 ownedWabas: await safeGet('https://graph.facebook.com/v22.0/1983617422302091/owned_whatsapp_business_accounts?fields=id,name,message_template_namespace'),
                 clientWabas: await safeGet('https://graph.facebook.com/v22.0/1983617422302091/client_whatsapp_business_accounts?fields=id,name,message_template_namespace')
-            },
-            id_2021254895254703: {
-                metadata: await safeGet('https://graph.facebook.com/v22.0/2021254895254703?metadata=1'),
-                phones: await safeGet('https://graph.facebook.com/v22.0/2021254895254703/phone_numbers?fields=id,display_phone_number,verified_name')
-            },
-            id_3953189031490997: {
-                metadata: await safeGet('https://graph.facebook.com/v22.0/3953189031490997?metadata=1'),
-                phones: await safeGet('https://graph.facebook.com/v22.0/3953189031490997/phone_numbers?fields=id,display_phone_number,verified_name')
             }
         };
 
