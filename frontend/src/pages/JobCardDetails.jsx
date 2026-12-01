@@ -330,7 +330,7 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
       return;
     }
 
-    const sendAction = sessionInfo?.active ? 'direct' : 'send_direct';
+    const sendAction = 'send_direct';
     setIsSendingWhatsApp(true);
     setWhatsAppSendStatus({
       success: true,
@@ -4198,26 +4198,12 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                 <label className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                   Customer WhatsApp / Mobile Number *
                 </label>
-                {isCheckingSession ? (
-                  <span className="flex items-center gap-1 text-[10px] text-slate-400">
-                    <Loader2 className="w-3 h-3 animate-spin" /> Checking 24h window...
-                  </span>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => checkCustomerSession(whatsAppRecipientPhone)}
-                    className="text-[10px] text-indigo-600 dark:text-indigo-400 font-bold hover:underline"
-                  >
-                    Refresh Session Status
-                  </button>
-                )}
               </div>
               <input
                 type="text"
                 value={whatsAppRecipientPhone}
                 onChange={(e) => {
                   setWhatsAppRecipientPhone(e.target.value);
-                  setSessionInfo(null);
                 }}
                 onBlur={() => checkCustomerSession(whatsAppRecipientPhone)}
                 placeholder="e.g. 9876543210"
@@ -4229,20 +4215,7 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
               </p>
             </div>
 
-            {/* 24-Hour Session Status Banner */}
-            {sessionInfo && sessionInfo.active && (
-              <div className="p-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-200 flex items-center justify-between">
-                <div className="flex items-center gap-2 font-bold">
-                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                  <span>Customer 24-Hour WhatsApp Session Active</span>
-                </div>
-                <span className="text-[10px] font-mono font-black text-emerald-600 dark:text-emerald-400">
-                  Expires in ~{sessionInfo.hoursRemaining}h
-                </span>
-              </div>
-            )}
-
-            {/* Meta Template & Sender Connection Status Banner */}
+            {/* Meta Template & Sender Connection Alerts (only when blocked or disconnected) */}
             {templateStatusInfo && (
               <div className="space-y-2">
                 {templateStatusInfo.phoneConnection?.checked && templateStatusInfo.phoneConnection.connected === false && (
@@ -4261,32 +4234,23 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
 
                 {sessionInfo && !sessionInfo.active && (() => {
                   const directTmpl = templateStatusInfo.directPhotoTemplate || templateStatusInfo;
+                  if (directTmpl.approved) return null;
                   return (
-                    <div className={`p-3 rounded-2xl border text-xs flex items-center justify-between ${
-                      directTmpl.approved
-                        ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
-                        : 'bg-rose-50 dark:bg-rose-950/30 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200'
-                    }`}>
+                    <div className="p-3 rounded-2xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 text-xs text-rose-800 dark:text-rose-200 flex items-center justify-between">
                       <div className="flex items-center gap-2">
-                        <span className={`w-2.5 h-2.5 rounded-full ${directTmpl.approved ? 'bg-emerald-500' : 'bg-rose-500 animate-pulse'}`}></span>
+                        <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse"></span>
                         <div>
                           <div className="font-extrabold flex items-center gap-1.5">
                             <span>Direct Photo Template:</span>
                             <code className="font-mono text-[11px] font-black">{directTmpl.templateName || 'mvss_vehicle_photo_direct'}</code>
                           </div>
                           <p className="text-[10px] opacity-80 mt-0.5">
-                            {directTmpl.approved
-                              ? 'Approved for direct vehicle photo delivery in WhatsApp (no customer reply required).'
-                              : directTmpl.reason}
+                            {directTmpl.reason}
                           </p>
                         </div>
                       </div>
-                      <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider shrink-0 ${
-                        directTmpl.approved
-                          ? 'bg-emerald-200 dark:bg-emerald-900 text-emerald-900 dark:text-emerald-100'
-                          : 'bg-rose-200 dark:bg-rose-900 text-rose-900 dark:text-rose-100'
-                      }`}>
-                        {directTmpl.approved ? 'APPROVED' : (directTmpl.status || 'NOT APPROVED')}
+                      <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider shrink-0 bg-rose-200 dark:bg-rose-900 text-rose-900 dark:text-rose-100">
+                        {directTmpl.status || 'NOT APPROVED'}
                       </span>
                     </div>
                   );
@@ -4342,42 +4306,31 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                 {liveDeliveryStatus === 'delivered' || liveDeliveryStatus === 'read' || liveDeliveryStatus === 'pending_session' ? 'Close' : 'Cancel'}
               </button>
 
-              {isCheckingSession ? (
-                <button
-                  type="button"
-                  disabled
-                  className="flex items-center justify-center gap-2 px-5 py-2.5 bg-slate-200 dark:bg-slate-800 text-slate-500 rounded-xl text-xs font-bold uppercase tracking-wider cursor-not-allowed"
-                >
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Checking WhatsApp Status...</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => handleSendWhatsAppPhotos()}
-                  disabled={
-                    isSendingWhatsApp ||
-                    !whatsAppRecipientPhone.trim() ||
-                    selectedPhotoIds.size === 0 ||
-                    liveDeliveryStatus === 'delivered' ||
-                    liveDeliveryStatus === 'read' ||
-                    (!sessionInfo?.active && templateStatusInfo?.directPhotoTemplate && !templateStatusInfo.directPhotoTemplate.approved)
-                  }
-                  className="flex items-center justify-center gap-2 px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 dark:disabled:bg-slate-800 text-white disabled:text-slate-500 rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md hover:shadow-lg disabled:shadow-none cursor-pointer disabled:cursor-not-allowed"
-                >
-                  {isSendingWhatsApp ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Sending to WhatsApp...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Send className="w-4 h-4" />
-                      <span>Send {selectedPhotoIds.size} Photo(s)</span>
-                    </>
-                  )}
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => handleSendWhatsAppPhotos()}
+                disabled={
+                  isSendingWhatsApp ||
+                  !whatsAppRecipientPhone.trim() ||
+                  selectedPhotoIds.size === 0 ||
+                  liveDeliveryStatus === 'delivered' ||
+                  liveDeliveryStatus === 'read' ||
+                  (!sessionInfo?.active && templateStatusInfo?.directPhotoTemplate && !templateStatusInfo.directPhotoTemplate.approved)
+                }
+                className="flex items-center justify-center gap-2 px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 dark:disabled:bg-slate-800 text-white disabled:text-slate-500 rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md hover:shadow-lg disabled:shadow-none cursor-pointer disabled:cursor-not-allowed"
+              >
+                {isSendingWhatsApp ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Sending to WhatsApp...</span>
+                  </>
+                ) : (
+                  <>
+                    <Send className="w-4 h-4" />
+                    <span>Send {selectedPhotoIds.size} Photo(s)</span>
+                  </>
+                )}
+              </button>
             </div>
           </div>
         </div>
