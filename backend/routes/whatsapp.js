@@ -4,7 +4,7 @@ const router = express.Router();
 const WhatsAppLog = require('../models/WhatsAppLog');
 const Customer = require('../models/Customer');
 const { auth, restrictTo } = require('../middleware/auth');
-const { sendTemplateMessage, syncMetaTemplates, maskPhoneNumber, createDocumentTemplate, getAutomationStatus, setAutomationEnabled, isAutomationEnabled } = require('../services/whatsappService');
+const { sendTemplateMessage, syncMetaTemplates, maskPhoneNumber, createDocumentTemplate, getAutomationStatus, setAutomationEnabled, isAutomationEnabled, getEffectiveWabaId, getEffectivePhoneNumberId } = require('../services/whatsappService');
 const { handleInboundFeedbackReply } = require('../services/feedbackReminderService');
 const { handleInboundEstimateReply } = require('../services/estimateApprovalService');
 
@@ -670,8 +670,8 @@ router.get('/deep-audit', auth, restrictTo('Admin', 'Super Admin'), async (req, 
         audit.meAssignedWabas = await safeGet('https://graph.facebook.com/v22.0/me/assigned_whatsapp_business_accounts?fields=id,name');
         audit.meWabas = await safeGet('https://graph.facebook.com/v22.0/me/whatsapp_business_accounts?fields=id,name');
 
-        const activeWabaId = whatsappService.getEffectiveWabaId();
-        const activePhoneId = whatsappService.getEffectivePhoneNumberId();
+        const activeWabaId = getEffectiveWabaId();
+        const activePhoneId = getEffectivePhoneNumberId();
 
         // 4. Introspect Active Configured WABA (e.g. 1185500474138946)
         audit.activeWaba = {
