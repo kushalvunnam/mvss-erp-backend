@@ -135,7 +135,12 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({
+  limit: '10mb',
+  verify: (req, res, buf) => {
+    req.rawBody = buf;
+  }
+}));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 // Set Performance & Keep-Alive Headers
@@ -402,8 +407,8 @@ app.get('/api', (req, res) => {
   res.json({ 
     success: true, 
     message: 'AutoWorkshop Pro API is running.',
-    version: 'production-v2.4.0-whatsapp-photo-workflow-verified',
-    description: 'Official WhatsApp sender (+91 91771 77509) and Job Card WhatsApp photo sharing workflow end-to-end verified'
+    version: 'production-v2.5.0-whatsapp-photo-durable-queue-fix',
+    description: 'Durable WhatsApp photo queue, webhook signature verification, template/photo lifecycle separation, and GridFS media resolver'
   });
 });
 

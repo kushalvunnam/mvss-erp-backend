@@ -261,8 +261,21 @@ const JobCardSchema = new mongoose.Schema({
     messageId: { type: String },
     messageIds: [{ type: String }],
     stage: { type: String, default: 'VEHICLE_PHOTOS' },
+    jobCardNo: { type: String },
+    vehicleNumber: { type: String },
     templateName: { type: String },
     templateMessageId: { type: String },
+    templateStatus: {
+      type: String,
+      enum: ['submitted', 'accepted', 'sent', 'delivered', 'read', 'failed'],
+      default: null
+    },
+    templateSubmittedAt: { type: Date },
+    templateAcceptedAt: { type: Date },
+    templateDeliveredAt: { type: Date },
+    templateReadAt: { type: Date },
+    templateFailedAt: { type: Date },
+    templateError: { type: String },
     photoUrls: [{ type: String }],
     photoIds: [{ type: String }],
     photoCount: { type: Number, default: 0 },
@@ -270,7 +283,7 @@ const JobCardSchema = new mongoose.Schema({
     recipientName: { type: String },
     status: { 
       type: String, 
-      enum: ['accepted', 'pending_session', 'sending', 'sent', 'delivered', 'read', 'failed', 'partial'], 
+      enum: ['accepted', 'pending_session', 'sending', 'sent', 'delivered', 'read', 'failed', 'partial', 'cancelled'], 
       default: 'accepted' 
     },
     items: [{
@@ -293,6 +306,7 @@ const JobCardSchema = new mongoose.Schema({
     customerReplied: { type: Boolean, default: false },
     customerRepliedAt: { type: Date },
     autoDeliveredAt: { type: Date },
+    cancelledAt: { type: Date },
     metaErrorCode: { type: String },
     errorMessage: { type: String },
     error: { type: String },

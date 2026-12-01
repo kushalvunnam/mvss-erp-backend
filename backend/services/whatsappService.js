@@ -1,4 +1,5 @@
 const axios = require('axios');
+const crypto = require('crypto');
 const WhatsAppLog = require('../models/WhatsAppLog');
 
 // Official Meta WhatsApp Business Account & Sender configuration
@@ -8,6 +9,18 @@ const OFFICIAL_WABA_ID = '4778078332414981';
 const OFFICIAL_SENDER_PHONE = '919177177509';
 
 let resolvedVerifiedWabaId = null;
+let phoneConnectionState = {
+    checked: false,
+    connected: null,
+    status: null,
+    codeVerificationStatus: null,
+    platformType: null,
+    qualityRating: null,
+    displayPhoneNumber: null,
+    verifiedName: null,
+    error: null,
+    lastCheckedAt: null
+};
 
 const getEffectivePhoneNumberId = () => {
     const envId = process.env.META_WA_PHONE_NUMBER_ID;
@@ -911,15 +924,47 @@ const resolveTemplateSpec = (requestedName) => {
 };
 
 /**
+ * Returns the latest verified Meta Cloud API connection status for the official sender phone number.
+ */
+const getSenderConnectionStatus = () => ({ ...phoneConnectionState });
+
+/**
+ * Verifies Meta webhook X-Hub-Signature-256 HMAC signature using META_WA_APP_SECRET.
+ */
+const verifyWebhookSignature = (rawBody, signatureHeader) => {
+    const appSecret = process.env.META_WA_APP_SECRET;
+    if (!appSecret) {
+        return { verified: true, skipped: true, reason: 'META_WA_APP_SECRET not configured' };
+    }
+    if (!signatureHeader || !rawBody) {
+        return { verified: false, skipped: false, reason: 'Missing X-Hub-Signature-256 header or raw body' };
+    }
+    try {
+        const expected = 'sha256=' + crypto.createHmac('sha256', appSecret).update(rawBody).digest('hex');
+        const sigBuf = Buffer.from(String(signatureHeader));
+        const expBuf = Buffer.from(expected);
+        if (sigBuf.length !== expBuf.length) {
+            return { verified: false, skipped: false, reason: 'Webhook signature length mismatch' };
+        }
+        const match = crypto.timingSafeEqual(sigBuf, expBuf);
+        return { verified: match, skipped: false, reason: match ? null : 'Webhook signature mismatch' };
+    } catch (err) {
+        return { verified: false, skipped: false, reason: err.message };
+    }
+};
+
+/**
  * Checks the live Meta approval status of the vehicle photo re-engagement template
  * (mvss_vehicle_photos_available) under official WABA 4778078332414981.
  */
 const getPhotoTemplateStatus = () => {
     const photoTemplateName = process.env.META_WA_PHOTO_TEMPLATE || 'mvss_vehicle_photos_available';
     const spec = resolveTemplateSpec(photoTemplateName);
-    const status = (spec?.status || 'APPROVED').toUpperCase();
+    const hasLiveSyncRun = (dynamicTemplateMap.size > 0 || pendingTemplateMap.size > 0 || rejectedTemplateMap.size > 0);
+    const status = spec?.status ? String(spec.status).toUpperCase() : (hasLiveSyncRun ? 'NOT_REGISTERED' : 'UNVERIFIED');
     const isApproved = status === 'APPROVED';
     const wabaId = getEffectiveWabaId();
+    const phoneDisconnected = phoneConnectionState.checked && phoneConnectionState.connected === false;
 
     let reason = 'Template approved and ready for customer dispatch.';
     if (status === 'PENDING') {
@@ -928,6 +973,10 @@ const getPhotoTemplateStatus = () => {
         reason = `Template '${photoTemplateName}' was rejected by Meta under WABA ${wabaId} (${spec?.rejectedReason || 'Policy violation'}). Photo dispatch is disabled.`;
     } else if (status === 'NOT_REGISTERED' || !spec) {
         reason = `Template '${photoTemplateName}' is not registered under WABA ${wabaId}. Photo dispatch is disabled.`;
+    } else if (status === 'UNVERIFIED') {
+        reason = `Live Meta template status for '${photoTemplateName}' has not yet been verified against WABA ${wabaId}.`;
+    } else if (phoneDisconnected) {
+        reason = `Template '${photoTemplateName}' is APPROVED in WABA ${wabaId}, but sender +91 91771 77509 (Phone ID ${getEffectivePhoneNumberId()}) is currently ${phoneConnectionState.status || 'DISCONNECTED'} on Meta (${phoneConnectionState.platformType || 'ON_PREMISE'} / ${phoneConnectionState.codeVerificationStatus || 'NOT_VERIFIED'}).`;
     }
 
     return {
@@ -935,11 +984,16 @@ const getPhotoTemplateStatus = () => {
         status,
         approved: isApproved,
         language: spec?.language || 'en',
-        paramCount: spec?.paramCount || 3,
+        category: spec?.category || 'UTILITY',
+        paramCount: spec?.paramCount ?? 3,
+        bodyText: spec?.bodyText || null,
         rejectedReason: spec?.rejectedReason || (status === 'REJECTED' ? 'Rejected by Meta' : null),
-        canSend: isApproved,
+        canSend: isApproved && !phoneDisconnected,
         reason,
-        wabaId
+        wabaId,
+        phoneNumberId: getEffectivePhoneNumberId(),
+        senderPhone: getEffectiveSenderPhone(),
+        phoneConnection: { ...phoneConnectionState }
     };
 };
 
@@ -1181,13 +1235,30 @@ const syncMetaTemplates = async (customAxios = axios) => {
     let verifiedPhoneData = null;
     if (phoneNumberId) {
         try {
-            const phoneRes = await customAxios.get(`${GRAPH_API_BASE_URL}/${phoneNumberId}?fields=id,display_phone_number,verified_name,code_verification_status,quality_rating`, {
+            const phoneRes = await customAxios.get(`${GRAPH_API_BASE_URL}/${phoneNumberId}?fields=id,display_phone_number,verified_name,code_verification_status,quality_rating,status,account_mode,platform_type,throughput`, {
                 headers: { 'Authorization': `Bearer ${token}` }
             });
             auditReport.phoneVerification.verified = true;
             auditReport.phoneVerification.details = phoneRes.data;
             verifiedPhoneData = phoneRes.data;
-            console.log(`[WhatsApp Meta Audit] Phone Number ID ${phoneNumberId} verified on Meta: Display=${phoneRes.data.display_phone_number || 'N/A'} | Verified Name=${phoneRes.data.verified_name || 'N/A'} | Status=${phoneRes.data.code_verification_status || 'VERIFIED'} | Quality=${phoneRes.data.quality_rating || 'N/A'}`);
+
+            const isConnected = String(phoneRes.data.status || '').toUpperCase() === 'CONNECTED';
+            phoneConnectionState = {
+                checked: true,
+                connected: phoneRes.data.status ? isConnected : true,
+                status: phoneRes.data.status || null,
+                codeVerificationStatus: phoneRes.data.code_verification_status || null,
+                platformType: phoneRes.data.platform_type || null,
+                qualityRating: phoneRes.data.quality_rating || null,
+                displayPhoneNumber: phoneRes.data.display_phone_number || null,
+                verifiedName: phoneRes.data.verified_name || null,
+                error: (phoneRes.data.status && !isConnected)
+                    ? `Phone Number ID ${phoneNumberId} is ${phoneRes.data.status} (code_verification_status=${phoneRes.data.code_verification_status || 'UNKNOWN'}, platform_type=${phoneRes.data.platform_type || 'UNKNOWN'})`
+                    : null,
+                lastCheckedAt: new Date().toISOString()
+            };
+
+            console.log(`[WhatsApp Meta Audit] Phone Number ID ${phoneNumberId} verified on Meta: Display=${phoneRes.data.display_phone_number || 'N/A'} | Verified Name=${phoneRes.data.verified_name || 'N/A'} | Connection=${phoneRes.data.status || 'N/A'} | Verification=${phoneRes.data.code_verification_status || 'VERIFIED'} | Platform=${phoneRes.data.platform_type || 'N/A'} | Quality=${phoneRes.data.quality_rating || 'N/A'}`);
             
             const expectedPhone = getEffectiveSenderPhone();
             if (expectedPhone && phoneRes.data.display_phone_number) {
@@ -1200,6 +1271,18 @@ const syncMetaTemplates = async (customAxios = axios) => {
         } catch (phoneErr) {
             const errDetails = getMetaErrorDetails(phoneErr);
             auditReport.phoneVerification.error = errDetails.formatted;
+            phoneConnectionState = {
+                checked: true,
+                connected: false,
+                status: 'ERROR',
+                codeVerificationStatus: null,
+                platformType: null,
+                qualityRating: null,
+                displayPhoneNumber: null,
+                verifiedName: null,
+                error: errDetails.formatted,
+                lastCheckedAt: new Date().toISOString()
+            };
             console.warn(`[WhatsApp Meta Audit] Phone Number ID ${phoneNumberId} check failed:`, errDetails.formatted);
         }
     } else {
@@ -2061,6 +2144,7 @@ const sendImageMessage = async ({
     imageUrl,
     imageBuffer,
     filename = 'vehicle_photo.jpg',
+    mimeType = 'image/jpeg',
     caption = '',
     recipientName = 'Unknown',
     relatedEntity,
@@ -2162,14 +2246,16 @@ const sendImageMessage = async ({
             const uploadRes = await uploadMediaToMeta({
                 buffer: imageBuffer,
                 filename: filename || 'vehicle_photo.jpg',
-                mimeType: 'image/jpeg'
+                mimeType: mimeType || 'image/jpeg'
             }, customAxios);
             if (uploadRes.success && uploadRes.mediaId) {
                 imagePayload.id = uploadRes.mediaId;
+            } else {
+                throw new Error(`Meta media upload failed: ${uploadRes.error || 'Unknown upload error'}`);
             }
         }
 
-        // If media ID wasn't set, use publicly accessible link
+        // If media ID wasn't set, use verified publicly accessible external link
         if (!imagePayload.id && imageUrl) {
             imagePayload.link = imageUrl;
         }
@@ -2528,6 +2614,8 @@ module.exports = {
     setAutomationEnabled,
     getAutomationStatus,
     getPhotoTemplateStatus,
+    getSenderConnectionStatus,
+    verifyWebhookSignature,
     getEffectivePhoneNumberId,
     getEffectiveWabaId,
     getEffectiveSenderPhone,

@@ -196,7 +196,7 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
 
   const pollPhotoDeliveryStatus = (attempt = 1) => {
     const targetId = jc?._id || jcId || jc?.jobCardNo;
-    if (!targetId || attempt > 8) {
+    if (!targetId || attempt > 24) {
       setIsPollingStatus(false);
       return;
     }
@@ -213,6 +213,11 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
           }
           if (data.latest) {
             const s = data.latest.status;
+            const tStatus = data.latest.templateStatus;
+            const items = data.latest.items || [];
+            const deliveredCount = items.filter(i => ['delivered', 'read'].includes(i.status)).length;
+            const failedCount = items.filter(i => i.status === 'failed').length;
+
             if (data.history) {
               setJc(prev => ({ ...prev, whatsappHistory: data.history }));
             }
@@ -221,7 +226,9 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
               setWhatsAppSendStatus({
                 success: true,
                 status: s,
-                message: s === 'read' ? 'Photos read by customer.' : 'Photos successfully delivered to customer (Meta Webhook confirmed).',
+                message: s === 'read'
+                  ? `Photos read by customer (${deliveredCount || data.latest.photoCount || 1} confirmed).`
+                  : `Photos delivered (${deliveredCount || data.latest.photoCount || 1} confirmed via Meta webhook).`,
                 details: data.latest
               });
               setIsPollingStatus(false);
@@ -231,7 +238,7 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
               setWhatsAppSendStatus({
                 success: false,
                 status: 'partial',
-                message: data.latest.errorMessage || data.latest.error || 'Partially delivered. Some photos failed to deliver.',
+                message: data.latest.errorMessage || data.latest.error || `Partial delivery: ${deliveredCount} delivered, ${failedCount} failed.`,
                 details: data.latest
               });
               setIsPollingStatus(false);
@@ -241,20 +248,49 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
               setWhatsAppSendStatus({
                 success: false,
                 status: 'failed',
-                message: data.latest.errorMessage || data.latest.error || 'Delivery failed per WhatsApp confirmation.',
+                message: data.latest.errorMessage || data.latest.error || 'Failed delivery per Meta webhook.',
                 details: data.latest
               });
               setIsPollingStatus(false);
               return;
+            } else if (s === 'sending') {
+              setLiveDeliveryStatus('sending');
+              setWhatsAppSendStatus({
+                success: true,
+                status: 'sending',
+                message: 'Customer replied! Photos are now sending via WhatsApp Cloud API...',
+                details: data.latest
+              });
+            } else if (s === 'accepted' || s === 'sent') {
+              setLiveDeliveryStatus(s);
+              setWhatsAppSendStatus({
+                success: true,
+                status: s,
+                message: 'Photos submitted to Meta. Awaiting Meta delivery webhook...',
+                details: data.latest
+              });
+            } else if (s === 'pending_session') {
+              setLiveDeliveryStatus('pending_session');
+              const tmplMsg = tStatus === 'delivered' || tStatus === 'read'
+                ? 'Template delivered! Waiting for customer reply (photos queued).'
+                : tStatus === 'failed'
+                  ? `Template failed (${data.latest.templateError || 'Meta error'}). Photos remain safely queued.`
+                  : 'Template accepted by Meta. Waiting for customer reply (photos queued).';
+              setWhatsAppSendStatus({
+                success: tStatus !== 'failed',
+                status: 'pending_session',
+                message: tmplMsg,
+                details: data.latest
+              });
             }
           }
         }
-        // Continue polling if still accepted or sent
+        // Continue polling while waiting for customer reply or Meta webhook receipt
         pollPhotoDeliveryStatus(attempt + 1);
       } catch (pollErr) {
         setIsPollingStatus(false);
       }
-    }, 2500);
+    }, 3000);
   };
 
   const handleOpenWhatsAppModal = (overridePhotoIds = null) => {
@@ -274,9 +310,10 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
     const customerPhone = jc.customerMobile || jc.customerId?.mobile || jc.customerId?.phone || jc.customerDetails?.mobile || '';
     const customerName = jc.customerName || jc.customerId?.name || jc.customerDetails?.name || 'Customer';
     const jcNo = jc.jobCardNo || jc.jobCardNumber || 'Job Card';
+    const vehNo = jc.vehicleNumber || jc.vehicleId?.vehicleNumber || jc.vehicleDetails?.vehicleNumber || 'Vehicle';
 
     setWhatsAppRecipientPhone(customerPhone);
-    setWhatsAppCustomMessage(`Hello ${customerName}, please find the vehicle photos for your Job Card ${jcNo} at MVSS Automobiles.`);
+    setWhatsAppCustomMessage(`Hello ${customerName}, please find the vehicle photos for Vehicle ${vehNo} (Job Card ${jcNo}) at MVSS Automobiles.`);
     setWhatsAppSendStatus(null);
     setLiveDeliveryStatus('idle');
     setIsWhatsAppModalOpen(true);
@@ -294,8 +331,14 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
     }
 
     setIsSendingWhatsApp(true);
-    setWhatsAppSendStatus(null);
-    setLiveDeliveryStatus('idle');
+    setWhatsAppSendStatus({
+      success: true,
+      status: queueReengagement ? 'template_submitted' : 'photos_submitted',
+      message: queueReengagement
+        ? 'Template submitted to Meta & queueing selected photos...'
+        : 'Photos submitting to Meta WhatsApp Cloud API...'
+    });
+    setLiveDeliveryStatus(queueReengagement ? 'template_submitted' : 'sending');
 
     const targetId = jc?._id || jcId || jc?.jobCardNo;
     try {
@@ -321,17 +364,17 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
           setWhatsAppSendStatus({
             success: true,
             status: 'pending_session',
-            message: data.message || 'Approved template dispatched. Photos queued for automatic delivery once customer replies.'
+            message: data.message || 'Template accepted by Meta. Photos queued — waiting for customer reply.'
           });
+          pollPhotoDeliveryStatus(1);
         } else {
-          // Standard accepted response
+          // Standard accepted response (NEVER displayed as delivered until webhook!)
           setLiveDeliveryStatus('accepted');
           setWhatsAppSendStatus({
             success: true,
             status: 'accepted',
-            message: 'Message accepted by WhatsApp. Waiting for delivery confirmation.'
+            message: 'Photos submitted to Meta. Awaiting Meta delivery confirmation webhook...'
           });
-          // Start live delivery confirmation polling
           pollPhotoDeliveryStatus(1);
         }
 
@@ -352,10 +395,16 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
           });
         }
 
+        // Keep durable queue history visible in UI even when template fails
+        if (data.whatsappHistory) {
+          setJc(prev => ({ ...prev, whatsappHistory: data.whatsappHistory }));
+        }
+
         setLiveDeliveryStatus('failed');
         setWhatsAppSendStatus({
           success: false,
           status: 'failed',
+          queuePreserved: Boolean(data.queuePreserved),
           sessionExpired: isSessionExpired,
           message: errMessage,
           results: data.results || []
@@ -2449,37 +2498,62 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                   const isSending = hist.status === 'sending';
                   const isPartial = hist.status === 'partial';
                   const isFailed = hist.status === 'failed';
+                  const isCancelled = hist.status === 'cancelled';
+
+                  const itemsList = Array.isArray(hist.items) ? hist.items : [];
+                  const totalCount = hist.photoCount || itemsList.length || (hist.photoUrls ? hist.photoUrls.length : 1);
+                  const queuedCount = itemsList.filter(i => ['queued', 'waiting_customer_reply'].includes(i.status)).length;
+                  const submittedCount = itemsList.filter(i => ['sent', 'accepted', 'sending'].includes(i.status)).length;
+                  const deliveredCount = itemsList.filter(i => ['delivered', 'read'].includes(i.status)).length;
+                  const failedCount = itemsList.filter(i => i.status === 'failed').length;
 
                   let badgeClass = 'bg-slate-100 text-slate-600 border-slate-300';
-                  let statusLabel = 'Accepted by WhatsApp';
+                  let statusLabel = 'Photos Submitted to Meta';
 
                   if (isDelivered) {
                     badgeClass = 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 border-emerald-300';
-                    statusLabel = 'Delivered to Customer';
+                    statusLabel = 'Photos Delivered';
                   } else if (isRead) {
                     badgeClass = 'bg-purple-50 text-purple-700 dark:bg-purple-950/40 dark:text-purple-300 border-purple-300';
-                    statusLabel = 'Read by Customer';
-                  } else if (isSent) {
+                    statusLabel = 'Photos Read';
+                  } else if (isSent || isAccepted) {
                     badgeClass = 'bg-sky-50 text-sky-700 dark:bg-sky-950/40 dark:text-sky-300 border-sky-300';
-                    statusLabel = 'Sent to Meta';
-                  } else if (isAccepted) {
-                    badgeClass = 'bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300 border-amber-300';
-                    statusLabel = 'Accepted (Waiting Delivery)';
+                    statusLabel = 'Photos Submitted to Meta';
                   } else if (isPending) {
                     badgeClass = 'bg-orange-50 text-orange-700 dark:bg-orange-950/40 dark:text-orange-300 border-orange-300';
-                    statusLabel = 'Queued (Awaiting Customer Reply)';
+                    statusLabel = 'Photos Queued (Waiting for Customer Reply)';
                   } else if (isSending) {
                     badgeClass = 'bg-blue-50 text-blue-700 dark:bg-blue-950/40 dark:text-blue-300 border-blue-300';
-                    statusLabel = 'Sending Photos...';
+                    statusLabel = 'Photos Sending';
                   } else if (isPartial) {
                     badgeClass = 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-200 border-amber-400';
-                    statusLabel = 'Partially Delivered';
+                    statusLabel = 'Partial Delivery';
                   } else if (isFailed) {
                     badgeClass = 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300 border-rose-300';
-                    statusLabel = 'Delivery Failed';
+                    statusLabel = 'Photo Delivery Failed';
+                  } else if (isCancelled) {
+                    badgeClass = 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-400 border-slate-300';
+                    statusLabel = 'Queue Cancelled';
                   }
 
-                  const failedItems = (hist.items || []).filter(i => i.status === 'failed');
+                  const tStatus = hist.templateStatus;
+                  let tmplBadgeClass = 'bg-slate-100 text-slate-700 border-slate-300';
+                  let tmplLabel = '';
+                  if (tStatus === 'submitted') {
+                    tmplBadgeClass = 'bg-amber-50 text-amber-700 border-amber-300';
+                    tmplLabel = 'Template Submitted';
+                  } else if (tStatus === 'accepted' || tStatus === 'sent') {
+                    tmplBadgeClass = 'bg-sky-50 text-sky-700 border-sky-300';
+                    tmplLabel = 'Template Accepted by Meta';
+                  } else if (tStatus === 'delivered' || tStatus === 'read') {
+                    tmplBadgeClass = 'bg-emerald-50 text-emerald-700 border-emerald-300';
+                    tmplLabel = 'Template Delivered';
+                  } else if (tStatus === 'failed') {
+                    tmplBadgeClass = 'bg-rose-50 text-rose-700 border-rose-300';
+                    tmplLabel = 'Template Failed';
+                  }
+
+                  const failedItems = itemsList.filter(i => i.status === 'failed');
                   const failedPhotoIds = failedItems.length > 0
                     ? failedItems.map(i => i.photoId)
                     : (hist.photoUrls || []).map(u => {
@@ -2491,11 +2565,16 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                     <div key={hIdx} className="p-3.5 bg-slate-50 dark:bg-slate-800/40 rounded-xl border border-slate-200 dark:border-slate-800 text-xs space-y-2.5">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <div className="flex items-center gap-2 flex-wrap">
+                          {tmplLabel && (
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase border ${tmplBadgeClass}`}>
+                              {tmplLabel}
+                            </span>
+                          )}
                           <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase border ${badgeClass}`}>
                             {statusLabel}
                           </span>
                           <span className="font-black text-slate-800 dark:text-slate-100">
-                            {hist.photoCount || (hist.photoUrls ? hist.photoUrls.length : 1)} vehicle photo(s)
+                            {totalCount} selected
                           </span>
                           <span className="text-slate-400">to</span>
                           <span className="font-mono font-bold text-slate-700 dark:text-slate-200">{hist.recipientPhone}</span>
@@ -2510,7 +2589,7 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                               type="button"
                               onClick={() => handleOpenWhatsAppModal(failedPhotoIds)}
                               className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[10px] font-black uppercase cursor-pointer transition-colors shadow-2xs"
-                              title="Resend only failed photos without re-dispatching delivered ones"
+                              title="Retry only failed photos without re-sending already delivered photos"
                             >
                               Retry Failed ({failedPhotoIds.length})
                             </button>
@@ -2518,11 +2597,30 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                         </div>
                       </div>
 
+                      {/* Photo Counts Summary */}
+                      <div className="flex flex-wrap items-center gap-2 text-[10px] font-bold">
+                        <span className="px-2 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                          Selected: {totalCount}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-orange-100/80 dark:bg-orange-950/40 text-orange-800 dark:text-orange-300">
+                          Queued: {queuedCount}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-sky-100/80 dark:bg-sky-950/40 text-sky-800 dark:text-sky-300">
+                          Submitted: {submittedCount}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-emerald-100/80 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300">
+                          Delivered: {deliveredCount}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-rose-100/80 dark:bg-rose-950/40 text-rose-800 dark:text-rose-300">
+                          Failed: {failedCount}
+                        </span>
+                      </div>
+
                       {/* Customer Reply & Engagement Status */}
                       {hist.customerReplied ? (
                         <div className="text-[11px] text-emerald-700 dark:text-emerald-300 font-bold bg-emerald-50 dark:bg-emerald-950/30 p-2 rounded-lg border border-emerald-200 dark:border-emerald-800/50 flex items-center gap-1.5">
                           <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-                          <span>Customer replied via WhatsApp. 24-hour window reopened and photos dispatched.</span>
+                          <span>Customer replied via WhatsApp. 24-hour window reopened and queued photos submitted.</span>
                           {hist.customerRepliedAt && (
                             <span className="font-mono text-[10px] font-medium opacity-75">
                               ({new Date(hist.customerRepliedAt).toLocaleString('en-IN')})
@@ -2532,18 +2630,24 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                       ) : hist.status === 'pending_session' ? (
                         <div className="text-[11px] text-amber-800 dark:text-amber-200 font-semibold bg-amber-50 dark:bg-amber-950/30 p-2 rounded-lg border border-amber-200 dark:border-amber-800/50 flex items-center gap-1.5">
                           <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
-                          <span>Awaiting customer WhatsApp reply. Photos will automatically be delivered once customer replies.</span>
+                          <span>
+                            {tStatus === 'failed'
+                              ? 'Template notification failed — Photos remain queued safely. Resolve the sender/template error below before retrying.'
+                              : tStatus === 'delivered' || tStatus === 'read'
+                                ? 'Template delivered to customer. Waiting for customer reply to unlock 24h media window.'
+                                : 'Waiting for customer reply. Selected photos are queued and will send automatically once customer replies.'}
+                          </span>
                         </div>
                       ) : null}
 
                       {/* Individual Photo Delivery Status */}
-                      {hist.items && hist.items.length > 0 && (
+                      {itemsList.length > 0 && (
                         <div className="pt-2 border-t border-slate-200/70 dark:border-slate-800">
                           <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 mb-1.5">
-                            Individual Photo Delivery Tracking ({hist.items.length})
+                            Individual Photo Delivery Tracking ({itemsList.length})
                           </div>
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                            {hist.items.map((item, iIdx) => {
+                            {itemsList.map((item, iIdx) => {
                               const itDelivered = item.status === 'delivered';
                               const itRead = item.status === 'read';
                               const itSent = item.status === 'sent' || item.status === 'accepted';
@@ -2552,33 +2656,40 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                               const itSending = item.status === 'sending';
 
                               return (
-                                <div key={iIdx} className="flex items-center justify-between p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[10px]">
-                                  <div className="flex items-center gap-2 truncate">
-                                    <span className="font-black text-slate-700 dark:text-slate-300 font-mono">#{iIdx + 1}</span>
-                                    <span className="truncate font-semibold text-slate-800 dark:text-slate-200">{item.photoType || 'Vehicle Photo'}</span>
+                                <div key={iIdx} className="flex flex-col p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[10px] gap-1">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2 truncate">
+                                      <span className="font-black text-slate-700 dark:text-slate-300 font-mono">#{iIdx + 1}</span>
+                                      <span className="truncate font-semibold text-slate-800 dark:text-slate-200">{item.photoType || 'Vehicle Photo'}</span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <span className={`px-2 py-0.5 rounded font-black text-[9px] uppercase tracking-wider ${
+                                        itRead ? 'bg-purple-100 text-purple-700 dark:bg-purple-950 dark:text-purple-300' :
+                                        itDelivered ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' :
+                                        itSent ? 'bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300' :
+                                        itFailed ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300' :
+                                        itSending ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300' :
+                                        'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300'
+                                      }`}>
+                                        {itRead ? 'Photos Read' : itDelivered ? 'Photos Delivered' : itSent ? 'Photos Submitted' : itFailed ? 'Failed' : itSending ? 'Sending' : 'Queued'}
+                                      </span>
+                                      {itFailed && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleOpenWhatsAppModal([item.photoId])}
+                                          className="px-1.5 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[9px] font-black uppercase cursor-pointer"
+                                          title="Retry only this failed photo"
+                                        >
+                                          Retry
+                                        </button>
+                                      )}
+                                    </div>
                                   </div>
-                                  <div className="flex items-center gap-1.5 shrink-0">
-                                    <span className={`px-2 py-0.5 rounded font-black text-[9px] uppercase tracking-wider ${
-                                      itRead ? 'bg-purple-100 text-purple-700 dark:bg-purple-950 dark:text-purple-300' :
-                                      itDelivered ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' :
-                                      itSent ? 'bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300' :
-                                      itFailed ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300' :
-                                      itSending ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300' :
-                                      'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-300'
-                                    }`}>
-                                      {itRead ? 'Read' : itDelivered ? 'Delivered' : itSent ? 'Sent to Meta' : itFailed ? 'Failed' : itSending ? 'Sending' : 'Queued'}
+                                  {itFailed && item.error && (
+                                    <span className="text-[9px] text-rose-600 dark:text-rose-400 truncate" title={item.error}>
+                                      {item.error}
                                     </span>
-                                    {itFailed && (
-                                      <button
-                                        type="button"
-                                        onClick={() => handleOpenWhatsAppModal([item.photoId])}
-                                        className="px-1.5 py-0.5 bg-rose-600 hover:bg-rose-700 text-white rounded text-[9px] font-black uppercase cursor-pointer"
-                                        title="Retry only this failed photo"
-                                      >
-                                        Retry
-                                      </button>
-                                    )}
-                                  </div>
+                                  )}
                                 </div>
                               );
                             })}
@@ -2586,9 +2697,9 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                         </div>
                       )}
 
-                      {isFailed && (hist.errorMessage || hist.error) && (
+                      {(isFailed || tStatus === 'failed' || isPartial) && (hist.templateError || hist.errorMessage || hist.error) && (
                         <div className="text-[11px] text-rose-600 dark:text-rose-400 font-semibold bg-rose-50/60 dark:bg-rose-950/20 p-2 rounded-lg border border-rose-200 dark:border-rose-900/40">
-                          <span className="font-bold">Reason:</span> {hist.errorMessage || hist.error}
+                          <span className="font-bold">Reason:</span> {hist.templateError || hist.errorMessage || hist.error}
                           {hist.metaErrorCode && <span className="ml-1 text-[10px] opacity-75">(Code: {hist.metaErrorCode})</span>}
                         </div>
                       )}
@@ -4167,32 +4278,50 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
               )
             )}
 
-            {/* Meta Template Approval Status Banner */}
-            {sessionInfo && !sessionInfo.active && templateStatusInfo && (
-              <div className={`p-3 rounded-2xl border text-xs flex items-center justify-between ${
-                templateStatusInfo.approved
-                  ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
-                  : 'bg-rose-50 dark:bg-rose-950/30 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200'
-              }`}>
-                <div className="flex items-center gap-2">
-                  <span className={`w-2.5 h-2.5 rounded-full ${templateStatusInfo.approved ? 'bg-emerald-500' : 'bg-rose-500 animate-pulse'}`}></span>
-                  <div>
-                    <div className="font-extrabold flex items-center gap-1.5">
-                      <span>Meta Template:</span>
-                      <code className="font-mono text-[11px] font-black">{templateStatusInfo.templateName || 'mvss_vehicle_photos_available'}</code>
+            {/* Meta Template & Sender Connection Status Banner */}
+            {templateStatusInfo && (
+              <div className="space-y-2">
+                {templateStatusInfo.phoneConnection?.checked && templateStatusInfo.phoneConnection.connected === false && (
+                  <div className="p-3 rounded-2xl border border-rose-400 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-800 dark:text-rose-200 flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-black uppercase tracking-wide">
+                        WhatsApp Sender {templateStatusInfo.phoneConnection.status || 'DISCONNECTED'} on Meta
+                      </div>
+                      <p className="text-[11px] mt-0.5 opacity-90">
+                        Official sender +91 91771 77509 (Phone ID: {templateStatusInfo.phoneNumberId}) is currently {templateStatusInfo.phoneConnection.status || 'DISCONNECTED'} ({templateStatusInfo.phoneConnection.platformType || 'ON_PREMISE'} / {templateStatusInfo.phoneConnection.codeVerificationStatus || 'NOT_VERIFIED'}). Meta will reject outbound messages (Error 133010) until reconnected in Meta WhatsApp Manager.
+                      </p>
                     </div>
-                    <p className="text-[10px] opacity-80 mt-0.5">
-                      {templateStatusInfo.reason}
-                    </p>
                   </div>
-                </div>
-                <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider shrink-0 ${
-                  templateStatusInfo.approved
-                    ? 'bg-emerald-200 dark:bg-emerald-900 text-emerald-900 dark:text-emerald-100'
-                    : 'bg-rose-200 dark:bg-rose-900 text-rose-900 dark:text-rose-100'
-                }`}>
-                  {templateStatusInfo.status}
-                </span>
+                )}
+
+                {sessionInfo && !sessionInfo.active && (
+                  <div className={`p-3 rounded-2xl border text-xs flex items-center justify-between ${
+                    templateStatusInfo.approved
+                      ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                      : 'bg-rose-50 dark:bg-rose-950/30 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                  }`}>
+                    <div className="flex items-center gap-2">
+                      <span className={`w-2.5 h-2.5 rounded-full ${templateStatusInfo.approved ? 'bg-emerald-500' : 'bg-rose-500 animate-pulse'}`}></span>
+                      <div>
+                        <div className="font-extrabold flex items-center gap-1.5">
+                          <span>Meta Template:</span>
+                          <code className="font-mono text-[11px] font-black">{templateStatusInfo.templateName || 'mvss_vehicle_photos_available'}</code>
+                        </div>
+                        <p className="text-[10px] opacity-80 mt-0.5">
+                          {templateStatusInfo.reason}
+                        </p>
+                      </div>
+                    </div>
+                    <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider shrink-0 ${
+                      templateStatusInfo.approved
+                        ? 'bg-emerald-200 dark:bg-emerald-900 text-emerald-900 dark:text-emerald-100'
+                        : 'bg-rose-200 dark:bg-rose-900 text-rose-900 dark:text-rose-100'
+                    }`}>
+                      {templateStatusInfo.approved ? 'APPROVED' : 'Template Not Approved'}
+                    </span>
+                  </div>
+                )}
               </div>
             )}
 

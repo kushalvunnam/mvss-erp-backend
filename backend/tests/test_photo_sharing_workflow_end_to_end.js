@@ -1,6 +1,7 @@
 const assert = require('assert');
 const path = require('path');
 const http = require('http');
+const crypto = require('crypto');
 const express = require('express');
 const axios = require('axios');
 const jwt = require('jsonwebtoken');
@@ -11,13 +12,37 @@ process.env.META_WA_PHONE_NUMBER_ID = '1435390016330145';
 process.env.META_WA_BUSINESS_ACCOUNT_ID = '4778078332414981';
 process.env.WHATSAPP_BUSINESS_PHONE = '919177177509';
 process.env.JWT_SECRET = 'autoworkshop_secret_key_123';
+process.env.META_WA_APP_SECRET = 'test_app_secret_for_webhook_hmac';
 
-// Intercept axios calls to Meta Graph API
+// Intercept axios calls to Meta Graph API and test CDN image URLs
 const originalPost = axios.post;
 const originalGet = axios.get;
+const originalHead = axios.head;
 let mockWamidCounter = 1000;
+let simulateMeta133010 = false;
+const capturedMetaPayloads = [];
+
 axios.post = async function(url, data, config) {
   if (typeof url === 'string' && url.includes('graph.facebook.com')) {
+    if (simulateMeta133010 && url.includes('/messages')) {
+      const err = new Error('Request failed with status code 400');
+      err.response = {
+        status: 400,
+        data: {
+          error: {
+            message: '(#133010) Account not registered',
+            type: 'OAuthException',
+            code: 133010,
+            fbtrace_id: 'TEST_TRACE_133010'
+          }
+        }
+      };
+      throw err;
+    }
+    capturedMetaPayloads.push({ url, data });
+    if (url.includes('/media')) {
+      return { status: 200, data: { id: `media.TEST_${++mockWamidCounter}` } };
+    }
     mockWamidCounter++;
     return {
       status: 200,
@@ -29,6 +54,29 @@ axios.post = async function(url, data, config) {
     };
   }
   return originalPost.apply(this, arguments);
+};
+
+axios.head = async function(url, config) {
+  if (typeof url === 'string' && url.includes('storage.mvssautomobiles.com')) {
+    if (url.includes('missing_404')) {
+      return { status: 404, headers: {} };
+    }
+    return { status: 200, headers: { 'content-type': 'image/jpeg' } };
+  }
+  return originalHead.apply(this, arguments);
+};
+
+// Intercept global fetch for uploadMediaToMeta
+const originalFetch = global.fetch;
+global.fetch = async function(url, opts) {
+  if (typeof url === 'string' && url.includes('graph.facebook.com') && url.includes('/media')) {
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ id: `media.TEST_UPLOAD_${++mockWamidCounter}` })
+    };
+  }
+  return originalFetch.apply(this, arguments);
 };
 
 axios.get = async function(url, config) {
@@ -125,6 +173,11 @@ Customer.findOne = () => makeQueryChain(null);
 Customer.findById = () => makeQueryChain(null);
 
 const gridfs = require('../utils/gridfs');
+const missingGridFsIds = new Set(['6b0d00000000000000000404']);
+gridfs.photoExists = async function(fileId) {
+  if (missingGridFsIds.has(String(fileId))) return null;
+  return { _id: fileId, filename: `gridfs_${fileId}.jpg`, contentType: 'image/jpeg', length: 2048 };
+};
 gridfs.downloadPhotoStream = function(fileId) {
   const { Readable } = require('stream');
   return Readable.from([Buffer.from('mock_image_binary_data')]);
@@ -282,7 +335,7 @@ WhatsAppLog.findOneAndUpdate = async function(query, update, options) {
   return doc;
 };
 
-// Create mock JobCard factory
+// Create mock JobCard factory (supports 4 photos including GridFS ObjectId URLs)
 function createMockJobCard(id, jobCardNo, customerPhone, customerName = 'Kushal Vunnam') {
   const jc = {
     _id: id,
@@ -297,13 +350,15 @@ function createMockJobCard(id, jobCardNo, customerPhone, customerName = 'Kushal 
     photos: [
       {
         _id: `photo_1_${id}`,
-        url: `https://storage.mvssautomobiles.com/photos/jc_${id}_front.jpg`,
+        url: '/api/jobcards/photo/6b0d168aa416a9d80cbd82b6',
+        publicId: '6b0d168aa416a9d80cbd82b6',
         photoType: 'Before Repair',
         originalName: 'front_bumper.jpg'
       },
       {
         _id: `photo_2_${id}`,
-        url: `https://storage.mvssautomobiles.com/photos/jc_${id}_side.jpg`,
+        url: 'https://mvss-erp-backend.onrender.com/api/jobcards/photo/6b0d168ba416a9d80cbd82c0',
+        publicId: '6b0d168ba416a9d80cbd82c0',
         photoType: 'Damage',
         originalName: 'side_scratch.jpg'
       },
@@ -312,6 +367,13 @@ function createMockJobCard(id, jobCardNo, customerPhone, customerName = 'Kushal 
         url: `https://storage.mvssautomobiles.com/photos/jc_${id}_rear.jpg`,
         photoType: 'After Repair',
         originalName: 'rear_tailgate.jpg'
+      },
+      {
+        _id: `photo_4_${id}`,
+        url: '/api/jobcards/photo/6b0d168ba416a9d80cbd82cb',
+        publicId: '6b0d168ba416a9d80cbd82cb',
+        photoType: 'During Repair',
+        originalName: 'engine_bay.jpg'
       }
     ],
     whatsappHistory: [],
@@ -327,9 +389,31 @@ function createMockJobCard(id, jobCardNo, customerPhone, customerName = 'Kushal 
   return jc;
 }
 
-// Setup Express test application
+// Helper to sign webhook payload with HMAC-SHA256
+function signWebhookPayload(payloadObj) {
+  const raw = JSON.stringify(payloadObj);
+  const sig = 'sha256=' + crypto.createHmac('sha256', process.env.META_WA_APP_SECRET).update(raw).digest('hex');
+  return { raw, sig };
+}
+
+async function postSignedWebhook(baseUrl, payloadObj) {
+  const { raw, sig } = signWebhookPayload(payloadObj);
+  return axios.post(`${baseUrl}/api/whatsapp/webhook`, raw, {
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Hub-Signature-256': sig
+    },
+    validateStatus: () => true
+  });
+}
+
+// Setup Express test application (with rawBody capture for signature check)
 const app = express();
-app.use(express.json());
+app.use(express.json({
+  verify: (req, res, buf) => {
+    req.rawBody = buf;
+  }
+}));
 app.use('/api/jobcards', jobcardsRoute);
 app.use('/api/whatsapp', whatsappRoute);
 
@@ -394,16 +478,47 @@ async function runTestSuite() {
 
     const queueEntryA = resA.data.whatsappHistory[0];
     assert.strictEqual(queueEntryA.status, 'pending_session', 'History entry status must be pending_session');
+    assert.strictEqual(queueEntryA.templateStatus, 'accepted', 'Template status must be accepted');
+    assert.strictEqual(queueEntryA.vehicleNumber, 'TS09EA1234', 'Vehicle reg must be persisted');
+    assert.strictEqual(queueEntryA.jobCardNo, 'MVSS/JC/26-27/101', 'Job Card no must be persisted');
     assert.strictEqual(queueEntryA.photoCount, 2, 'Must record 2 queued photos');
     assert.strictEqual(queueEntryA.items.length, 2, 'Must record 2 individual photo tracking items');
     assert.strictEqual(queueEntryA.items[0].status, 'waiting_customer_reply', 'Individual photo status must be waiting_customer_reply');
     assert.strictEqual(queueEntryA.customerReplied, false, 'customerReplied must be false initially');
-    console.log('✔ TEST A PASSED: Expired session + approved template queued photos cleanly with pending_session status.\n');
+
+    // Verify template delivered webhook updates templateStatus WITHOUT overwriting pending_session
+    const tmplDeliveredResA = await postSignedWebhook(baseUrl, {
+      object: 'whatsapp_business_account',
+      entry: [{
+        changes: [{
+          value: {
+            metadata: { phone_number_id: '1435390016330145' },
+            statuses: [{
+              id: queueEntryA.templateMessageId,
+              status: 'delivered',
+              timestamp: String(Math.floor(Date.now() / 1000))
+            }]
+          }
+        }]
+      }]
+    });
+    assert.strictEqual(tmplDeliveredResA.status, 200);
+    const afterTmplDeliveredA = await JobCard.findById(jcA._id);
+    assert.strictEqual(afterTmplDeliveredA.whatsappHistory[0].templateStatus, 'delivered', 'templateStatus must update to delivered');
+    assert.strictEqual(afterTmplDeliveredA.whatsappHistory[0].status, 'pending_session', 'Photo queue status must REMAIN pending_session until customer replies!');
+
+    // Verify invalid webhook signature is rejected with HTTP 401
+    const badSigRes = await axios.post(`${baseUrl}/api/whatsapp/webhook`, { object: 'whatsapp_business_account', entry: [] }, {
+      headers: { 'X-Hub-Signature-256': 'sha256=deadbeef' },
+      validateStatus: () => true
+    });
+    assert.strictEqual(badSigRes.status, 401, 'Invalid webhook signature must return 401');
+    console.log('✔ TEST A PASSED: Expired session + approved template persisted queue, preserved pending_session on template delivery, and enforced webhook signature.\n');
 
     // ---------------------------------------------------------------------------
-    // TEST B: Expired session + pending template
+    // TEST B: Expired session + pending template + durable queue on 133010 failure
     // ---------------------------------------------------------------------------
-    console.log('--- TEST B: Expired session + pending template ---');
+    console.log('--- TEST B: Expired session + pending template & durable queue preservation on 133010 ---');
     dynamicTemplateMap.delete('mvss_vehicle_photos_available');
     pendingTemplateMap.set('mvss_vehicle_photos_available', {
       name: 'mvss_vehicle_photos_available',
@@ -433,9 +548,8 @@ async function runTestSuite() {
     assert.strictEqual(resB.data.success, false);
     assert.strictEqual(resB.data.templateStatus, 'PENDING');
     assert(resB.data.error.includes('pending Meta approval'), 'Error must state template is pending Meta approval');
-    console.log('✔ TEST B PASSED: Expired session + pending template blocked dispatch and reported exact reason.\n');
 
-    // Reset template back to APPROVED
+    // Now test APPROVED template with Meta returning 133010 -> queue MUST be preserved in MongoDB!
     dynamicTemplateMap.set('mvss_vehicle_photos_available', {
       name: 'mvss_vehicle_photos_available',
       language: 'en',
@@ -443,14 +557,33 @@ async function runTestSuite() {
       paramCount: 3
     });
     pendingTemplateMap.delete('mvss_vehicle_photos_available');
+    simulateMeta133010 = true;
+    const resB2 = await axios.post(`${baseUrl}/api/jobcards/send-whatsapp-photos`, {
+      jobCardId: jcB._id,
+      photoIds: [jcB.photos[0]._id, jcB.photos[1]._id],
+      phone: '919866316790',
+      action: 'send_template_and_queue'
+    }, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+      validateStatus: () => true
+    });
+    simulateMeta133010 = false;
+    assert.strictEqual(resB2.status, 400, 'Must return 400 when Meta rejects with 133010');
+    assert.strictEqual(resB2.data.queuePreserved, true, 'Must report queuePreserved: true');
+    assert(resB2.data.error.includes('133010'), 'Must expose exact Meta 133010 error');
+    const persistedJcB = await JobCard.findById(jcB._id);
+    assert.strictEqual(persistedJcB.whatsappHistory.length, 1, 'Queue entry must be persisted even on template error');
+    assert.strictEqual(persistedJcB.whatsappHistory[0].templateStatus, 'failed', 'templateStatus must be failed');
+    assert.strictEqual(persistedJcB.whatsappHistory[0].items[0].status, 'waiting_customer_reply', 'Photos must NOT be marked sent');
+    console.log('✔ TEST B PASSED: Pending template blocked cleanly, and Meta 133010 error preserved durable queue without marking photos sent.\n');
 
     // ---------------------------------------------------------------------------
-    // TEST C: Customer replies and one photo is delivered
+    // TEST C: Customer replies and one GridFS photo is delivered
     // ---------------------------------------------------------------------------
-    console.log('--- TEST C: Customer replies and one photo is delivered ---');
+    console.log('--- TEST C: Customer replies and one GridFS photo is delivered ---');
     const jcC = createMockJobCard('jc_test_C_003', 'MVSS/JC/26-27/103', '919908128479');
     
-    // Queue 1 photo for jcC
+    // Queue 1 photo for jcC (stored in GridFS /api/jobcards/photo/...)
     await axios.post(`${baseUrl}/api/jobcards/send-whatsapp-photos`, {
       jobCardId: jcC._id,
       photoIds: [jcC.photos[0]._id],
@@ -460,9 +593,9 @@ async function runTestSuite() {
       headers: { Authorization: `Bearer ${adminToken}` }
     });
 
-    // Simulate customer replying via WhatsApp inbound webhook
+    // Simulate customer replying via signed WhatsApp inbound webhook
     const incomingMsgIdC = `wamid.INBOUND_${Date.now()}`;
-    const webhookReplyResC = await axios.post(`${baseUrl}/api/whatsapp/webhook`, {
+    const webhookReplyResC = await postSignedWebhook(baseUrl, {
       object: 'whatsapp_business_account',
       entry: [{
         changes: [{
@@ -482,17 +615,19 @@ async function runTestSuite() {
 
     assert.strictEqual(webhookReplyResC.status, 200);
 
-    // Verify JobCard updated to accepted/sent
+    // Verify JobCard updated to accepted/sent (NOT delivered before webhook)
     const updatedJcC = await JobCard.findById(jcC._id);
     const histEntryC = updatedJcC.whatsappHistory[0];
     assert.strictEqual(histEntryC.customerReplied, true, 'customerReplied must be true');
     assert.strictEqual(histEntryC.status, 'accepted', 'Queue status must transition to accepted upon photo dispatch');
     assert.strictEqual(histEntryC.items[0].status, 'sent', 'Individual photo item status must be sent');
+    assert(histEntryC.items[0].caption.includes('TS09EA1234'), 'Caption must include vehicle reg');
+    assert(histEntryC.items[0].caption.includes('MVSS/JC/26-27/103'), 'Caption must include Job Card No');
     const photoWamidC = histEntryC.items[0].messageId;
     assert(photoWamidC, 'Dispatched photo must have a wamid');
 
     // Simulate Meta Delivery Webhook Event for that wamid
-    const deliveryWebhookResC = await axios.post(`${baseUrl}/api/whatsapp/webhook`, {
+    const deliveryWebhookResC = await postSignedWebhook(baseUrl, {
       object: 'whatsapp_business_account',
       entry: [{
         changes: [{
@@ -517,18 +652,18 @@ async function runTestSuite() {
     assert.strictEqual(deliveredHistC.items[0].status, 'delivered', 'Photo item status must be delivered');
     assert(deliveredHistC.deliveredAt, 'deliveredAt timestamp must be recorded');
     assert(deliveredHistC.items[0].deliveredAt, 'Photo item deliveredAt timestamp must be recorded');
-    console.log('✔ TEST C PASSED: Customer reply triggered photo dispatch and delivery webhook marked photo delivered.\n');
+    console.log('✔ TEST C PASSED: Customer reply triggered GridFS photo dispatch and delivery webhook marked photo delivered.\n');
 
     // ---------------------------------------------------------------------------
-    // TEST D: Customer replies and multiple photos are delivered
+    // TEST D: Customer replies and 4 selected photos are delivered
     // ---------------------------------------------------------------------------
-    console.log('--- TEST D: Customer replies and multiple photos are delivered ---');
+    console.log('--- TEST D: Customer replies and 4 selected photos are delivered ---');
     const jcD = createMockJobCard('jc_test_D_004', 'MVSS/JC/26-27/104', '919963135676');
 
-    // Queue 3 photos
+    // Queue all 4 photos (mix of relative GridFS, absolute GridFS, external URL)
     await axios.post(`${baseUrl}/api/jobcards/send-whatsapp-photos`, {
       jobCardId: jcD._id,
-      photoIds: [jcD.photos[0]._id, jcD.photos[1]._id, jcD.photos[2]._id],
+      photoIds: jcD.photos.map(p => p._id),
       phone: '919963135676',
       action: 'send_template_and_queue'
     }, {
@@ -537,7 +672,7 @@ async function runTestSuite() {
 
     // Customer replies
     const incomingMsgIdD = `wamid.INBOUND_D_${Date.now()}`;
-    await axios.post(`${baseUrl}/api/whatsapp/webhook`, {
+    await postSignedWebhook(baseUrl, {
       object: 'whatsapp_business_account',
       entry: [{
         changes: [{
@@ -557,11 +692,12 @@ async function runTestSuite() {
 
     const updatedJcD = await JobCard.findById(jcD._id);
     const histEntryD = updatedJcD.whatsappHistory[0];
-    assert.strictEqual(histEntryD.items.length, 3, 'Must have 3 photo items');
+    assert.strictEqual(histEntryD.items.length, 4, 'Must have 4 photo items');
     const wamidsD = histEntryD.items.map(it => it.messageId);
+    assert(wamidsD.every(Boolean), 'All 4 photos must have wamids');
 
-    // Deliver photo 1 and photo 2
-    await axios.post(`${baseUrl}/api/whatsapp/webhook`, {
+    // Deliver first 3 photos
+    await postSignedWebhook(baseUrl, {
       object: 'whatsapp_business_account',
       entry: [{
         changes: [{
@@ -569,7 +705,8 @@ async function runTestSuite() {
             metadata: { phone_number_id: '1435390016330145' },
             statuses: [
               { id: wamidsD[0], status: 'delivered', timestamp: String(Math.floor(Date.now() / 1000)) },
-              { id: wamidsD[1], status: 'delivered', timestamp: String(Math.floor(Date.now() / 1000)) }
+              { id: wamidsD[1], status: 'delivered', timestamp: String(Math.floor(Date.now() / 1000)) },
+              { id: wamidsD[2], status: 'delivered', timestamp: String(Math.floor(Date.now() / 1000)) }
             ]
           }
         }]
@@ -579,17 +716,19 @@ async function runTestSuite() {
     const partialJcD = await JobCard.findById(jcD._id);
     assert.strictEqual(partialJcD.whatsappHistory[0].items[0].status, 'delivered');
     assert.strictEqual(partialJcD.whatsappHistory[0].items[1].status, 'delivered');
-    assert.strictEqual(partialJcD.whatsappHistory[0].items[2].status, 'sent');
+    assert.strictEqual(partialJcD.whatsappHistory[0].items[2].status, 'delivered');
+    assert.strictEqual(partialJcD.whatsappHistory[0].items[3].status, 'sent');
+    assert.strictEqual(partialJcD.whatsappHistory[0].status, 'sent', 'Parent must NOT be delivered until all 4 are delivered');
 
-    // Deliver photo 3
-    await axios.post(`${baseUrl}/api/whatsapp/webhook`, {
+    // Deliver photo 4
+    await postSignedWebhook(baseUrl, {
       object: 'whatsapp_business_account',
       entry: [{
         changes: [{
           value: {
             metadata: { phone_number_id: '1435390016330145' },
             statuses: [
-              { id: wamidsD[2], status: 'delivered', timestamp: String(Math.floor(Date.now() / 1000)) }
+              { id: wamidsD[3], status: 'delivered', timestamp: String(Math.floor(Date.now() / 1000)) }
             ]
           }
         }]
@@ -597,24 +736,23 @@ async function runTestSuite() {
     });
 
     const fullJcD = await JobCard.findById(jcD._id);
-    assert.strictEqual(fullJcD.whatsappHistory[0].status, 'delivered', 'Parent status must become delivered when all photos delivered');
-    assert(fullJcD.whatsappHistory[0].items.every(i => i.status === 'delivered'), 'All items must be delivered');
-    console.log('✔ TEST D PASSED: Multiple photos tracked independently and parent marked delivered when all photos delivered.\n');
+    assert.strictEqual(fullJcD.whatsappHistory[0].status, 'delivered', 'Parent status must become delivered when all 4 photos delivered');
+    assert(fullJcD.whatsappHistory[0].items.every(i => i.status === 'delivered'), 'All 4 items must be delivered');
+    console.log('✔ TEST D PASSED: 4 selected photos tracked independently and parent marked delivered when all 4 delivered.\n');
 
     // ---------------------------------------------------------------------------
     // TEST E: Duplicate webhook event (idempotency)
     // ---------------------------------------------------------------------------
     console.log('--- TEST E: Duplicate webhook event ---');
     const initialSentCount = fullJcD.whatsappHistory[0].items.length;
-    // Re-send the exact same incoming message webhook
-    await axios.post(`${baseUrl}/api/whatsapp/webhook`, {
+    await postSignedWebhook(baseUrl, {
       object: 'whatsapp_business_account',
       entry: [{
         changes: [{
           value: {
             metadata: { phone_number_id: '1435390016330145' },
             messages: [{
-              id: incomingMsgIdD, // Duplicate ID!
+              id: incomingMsgIdD,
               from: '919963135676',
               timestamp: String(Math.floor(Date.now() / 1000)),
               type: 'text',
@@ -630,38 +768,16 @@ async function runTestSuite() {
     console.log('✔ TEST E PASSED: Duplicate webhook event ignored cleanly without re-dispatching photos.\n');
 
     // ---------------------------------------------------------------------------
-    // TEST F: Failed photo retry without duplicating delivered photos
+    // TEST F: Missing image error + Failed photo retry without duplicating delivered photos
     // ---------------------------------------------------------------------------
-    console.log('--- TEST F: Failed photo retry without duplicating delivered photos ---');
+    console.log('--- TEST F: Missing image handling & failed photo retry without duplicating delivered photos ---');
     const jcF = createMockJobCard('jc_test_F_006', 'MVSS/JC/26-27/106', '919989309304');
-    
-    // Set up a partial history: photo 1 delivered, photo 2 failed
-    jcF.whatsappHistory.push({
-      messageId: 'batch_test_f',
-      messageIds: ['wamid.F1', 'wamid.F2'],
-      stage: 'VEHICLE_PHOTOS',
-      photoCount: 2,
-      recipientPhone: '919989309304',
-      recipientName: 'Kushal Vunnam',
-      status: 'partial',
-      sentAt: new Date(),
-      items: [
-        {
-          photoId: jcF.photos[0]._id,
-          url: jcF.photos[0].url,
-          status: 'delivered',
-          messageId: 'wamid.F1',
-          deliveredAt: new Date()
-        },
-        {
-          photoId: jcF.photos[1]._id,
-          url: jcF.photos[1].url,
-          status: 'failed',
-          messageId: null,
-          failedAt: new Date(),
-          error: 'Network connection timeout'
-        }
-      ]
+    jcF.photos.push({
+      _id: 'photo_missing_F',
+      url: '/api/jobcards/photo/6b0d00000000000000000404',
+      publicId: '6b0d00000000000000000404',
+      photoType: 'Damage',
+      originalName: 'missing.jpg'
     });
     await jcF.save();
 
@@ -673,28 +789,48 @@ async function runTestSuite() {
       status: 'received'
     });
 
-    // The user clicks retry on the failed item, sending ONLY the failed photo ID
-    const failedPhotoId = jcF.photos[1]._id;
+    // Send 1 valid photo + 1 missing GridFS photo -> partial failure!
+    const partialSendRes = await axios.post(`${baseUrl}/api/jobcards/send-whatsapp-photos`, {
+      jobCardId: jcF._id,
+      photoIds: [jcF.photos[0]._id, 'photo_missing_F'],
+      phone: '919989309304',
+      action: 'direct'
+    }, {
+      headers: { Authorization: `Bearer ${adminToken}` }
+    });
+    assert.strictEqual(partialSendRes.status, 200);
+    assert.strictEqual(partialSendRes.data.status, 'partial');
+    assert.strictEqual(partialSendRes.data.acceptedCount, 1);
+    assert.strictEqual(partialSendRes.data.failedCount, 1);
+
+    // Mark photo 1 delivered via webhook
+    const wamidF1 = partialSendRes.data.results[0].messageId;
+    await postSignedWebhook(baseUrl, {
+      object: 'whatsapp_business_account',
+      entry: [{ changes: [{ value: { metadata: { phone_number_id: '1435390016330145' }, statuses: [{ id: wamidF1, status: 'delivered', timestamp: String(Math.floor(Date.now() / 1000)) }] } }] }]
+    });
+
+    // Restore missing GridFS file and retry ONLY the failed photo ID
+    missingGridFsIds.delete('6b0d00000000000000000404');
     const retryRes = await axios.post(`${baseUrl}/api/jobcards/send-whatsapp-photos`, {
       jobCardId: jcF._id,
-      photoIds: [failedPhotoId], // ONLY the failed photo!
+      photoIds: ['photo_missing_F'],
       phone: '919989309304',
-      action: 'direct' // session is active or customer engaged
+      action: 'direct'
     }, {
       headers: { Authorization: `Bearer ${adminToken}` }
     });
 
     assert.strictEqual(retryRes.status, 200);
-    assert.strictEqual(retryRes.data.total, 1, 'Only 1 photo should be retried');
+    assert.strictEqual(retryRes.data.total, 1, 'Only 1 failed photo should be retried');
     assert.strictEqual(retryRes.data.acceptedCount, 1, 'Retry photo must be accepted');
 
     const updatedJcF = await JobCard.findById(jcF._id);
     assert.strictEqual(updatedJcF.whatsappHistory.length, 2, 'New retry history entry created');
-    const retryEntry = updatedJcF.whatsappHistory[1];
-    assert.strictEqual(retryEntry.items.length, 1, 'Retry entry must only have the retried photo');
-    assert.strictEqual(retryEntry.items[0].photoId, failedPhotoId, 'Retried photo ID must match failed photo');
+    assert.strictEqual(updatedJcF.whatsappHistory[1].items.length, 1, 'Retry entry must only have the retried photo');
+    assert.strictEqual(updatedJcF.whatsappHistory[1].items[0].photoId, 'photo_missing_F');
     assert.strictEqual(updatedJcF.whatsappHistory[0].items[0].status, 'delivered', 'Original delivered photo remains untouched');
-    console.log('✔ TEST F PASSED: Failed photo retried independently without re-sending already delivered photos.\n');
+    console.log('✔ TEST F PASSED: Missing image flagged cleanly and failed photo retried without duplicating delivered photos.\n');
 
     // ---------------------------------------------------------------------------
     // TEST G: Wrong customer or Job Card association
@@ -706,7 +842,7 @@ async function runTestSuite() {
     // 1. Attempt to send photo belonging to jcG2 under jcG1
     const invalidPhotoRes = await axios.post(`${baseUrl}/api/jobcards/send-whatsapp-photos`, {
       jobCardId: jcG1._id,
-      photoIds: [jcG2.photos[0]._id], // Photo from jcG2!
+      photoIds: [jcG2.photos[0]._id],
       phone: '919111111111',
       action: 'direct'
     }, {
@@ -715,7 +851,7 @@ async function runTestSuite() {
     });
 
     assert.strictEqual(invalidPhotoRes.status, 400, 'Must return 400 for photo not belonging to JobCard');
-    assert(invalidPhotoRes.data.error.includes('None of the selected photos belong to Job Card'), 'Error must specify photo does not belong to Job Card');
+    assert(invalidPhotoRes.data.error.includes('None of the selected photos belong to Job Card'));
     console.log('✔ Blocked sending photos belonging to another Job Card.');
 
     // 2. Queue photo for customer 1
@@ -729,7 +865,7 @@ async function runTestSuite() {
     });
 
     // Incoming webhook reply from customer 2 (different phone)
-    await axios.post(`${baseUrl}/api/whatsapp/webhook`, {
+    await postSignedWebhook(baseUrl, {
       object: 'whatsapp_business_account',
       entry: [{
         changes: [{
@@ -737,7 +873,7 @@ async function runTestSuite() {
             metadata: { phone_number_id: '1435390016330145' },
             messages: [{
               id: `wamid.INBOUND_G2_${Date.now()}`,
-              from: '919222222222', // Unrelated customer phone!
+              from: '919222222222',
               timestamp: String(Math.floor(Date.now() / 1000)),
               type: 'text',
               text: { body: 'Hello' }
@@ -747,18 +883,72 @@ async function runTestSuite() {
       }]
     });
 
-    // Verify jcG1 is STILL in pending_session and customerReplied is false
     const checkJcG1 = await JobCard.findById(jcG1._id);
     assert.strictEqual(checkJcG1.whatsappHistory[0].status, 'pending_session', 'Queue must NOT be triggered by unrelated customer');
     assert.strictEqual(checkJcG1.whatsappHistory[0].customerReplied, false, 'customerReplied must remain false');
-    console.log('✔ Verified incoming reply from unrelated customer does NOT trigger another customer\'s queued photos.');
     console.log('✔ TEST G PASSED: Security and cross-tenant/customer isolation fully enforced.\n');
 
+    // ---------------------------------------------------------------------------
+    // TEST H: Backend restart while photos are queued (durable queue persistence)
+    // ---------------------------------------------------------------------------
+    console.log('--- TEST H: Backend restart while photos are queued ---');
+    const jcH = createMockJobCard('jc_test_H_009', 'MVSS/JC/26-27/109', '919333333333');
+    const resH = await axios.post(`${baseUrl}/api/jobcards/send-whatsapp-photos`, {
+      jobCardId: jcH._id,
+      photoIds: [jcH.photos[0]._id, jcH.photos[1]._id],
+      phone: '919333333333',
+      action: 'send_template_and_queue'
+    }, {
+      headers: { Authorization: `Bearer ${adminToken}` }
+    });
+    assert.strictEqual(resH.status, 200);
+    assert.strictEqual(resH.data.status, 'pending_session');
+
+    // Simulate backend server restart: spin up a fresh Express server instance using the persisted DB store
+    server.close();
+    const restartedApp = express();
+    restartedApp.use(express.json({ verify: (req, res, buf) => { req.rawBody = buf; } }));
+    restartedApp.use('/api/jobcards', require('../routes/jobcards'));
+    restartedApp.use('/api/whatsapp', require('../routes/whatsapp'));
+    const restartedServer = await new Promise(resolve => {
+      const s = restartedApp.listen(0, () => resolve(s));
+    });
+    const restartedBase = `http://127.0.0.1:${restartedServer.address().port}`;
+
+    try {
+      // Customer replies AFTER backend restart
+      const replyResH = await postSignedWebhook(restartedBase, {
+        object: 'whatsapp_business_account',
+        entry: [{
+          changes: [{
+            value: {
+              metadata: { phone_number_id: '1435390016330145' },
+              messages: [{
+                id: `wamid.INBOUND_H_${Date.now()}`,
+                from: '919333333333',
+                timestamp: String(Math.floor(Date.now() / 1000)),
+                type: 'text',
+                text: { body: 'Send my photos' }
+              }]
+            }
+          }]
+        }]
+      });
+      assert.strictEqual(replyResH.status, 200);
+      const afterRestartJcH = await JobCard.findById(jcH._id);
+      assert.strictEqual(afterRestartJcH.whatsappHistory[0].status, 'accepted', 'Queued photos must auto-send after backend restart');
+      assert.strictEqual(afterRestartJcH.whatsappHistory[0].items.length, 2);
+      assert(afterRestartJcH.whatsappHistory[0].items.every(i => i.status === 'sent' && i.messageId));
+      console.log('✔ TEST H PASSED: Queued photos survived backend restart and delivered upon customer reply.\n');
+    } finally {
+      restartedServer.close();
+    }
+
     console.log('================================================================================');
-    console.log('  ALL 7 TESTS (A - G) PASSED WITH 100% SUCCESS!');
+    console.log('  ALL 8 TESTS (A - H) PASSED WITH 100% SUCCESS!');
     console.log('================================================================================');
   } finally {
-    server.close();
+    try { server.close(); } catch (_) {}
   }
 }
 
