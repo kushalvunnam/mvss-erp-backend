@@ -987,10 +987,8 @@ const verifyLiveSenderRegistration = async ({ forceRefresh = false } = {}, custo
         );
         const statusUpper = String(phoneRes.data.status || '').toUpperCase();
         const platformUpper = String(phoneRes.data.platform_type || '').toUpperCase();
-        const codeVerUpper = String(phoneRes.data.code_verification_status || '').toUpperCase();
         const isCloudApi = !platformUpper || platformUpper === 'CLOUD_API';
-        const isCodeOk = codeVerUpper !== 'NOT_VERIFIED';
-        const isConnected = (statusUpper ? statusUpper === 'CONNECTED' : true) && isCloudApi && isCodeOk;
+        const isConnected = (statusUpper ? statusUpper === 'CONNECTED' : true) && isCloudApi;
 
         phoneConnectionState = {
             checked: true,
@@ -1052,7 +1050,7 @@ const ensureSenderRegistered = async (customAxios = axios) => {
         const hasRealMetaRegistrationBlock = Boolean(
             pc.status === 'DISCONNECTED' ||
             (pc.platformType && pc.platformType !== 'CLOUD_API') ||
-            pc.codeVerificationStatus === 'NOT_VERIFIED'
+            (pc.status && !['CONNECTED', 'RATE_LIMITED', 'ERROR'].includes(pc.status))
         );
         // Do not break mocked unit suites that monkeypatch axios.post using a placeholder local .env token
         if (!hasRealMetaRegistrationBlock && (pc.status === 'ERROR' || pc.status === 'RATE_LIMITED')) {
@@ -1456,10 +1454,8 @@ const syncMetaTemplates = async (customAxios = axios) => {
 
             const statusUpper = String(phoneRes.data.status || '').toUpperCase();
             const platformUpper = String(phoneRes.data.platform_type || '').toUpperCase();
-            const codeVerUpper = String(phoneRes.data.code_verification_status || '').toUpperCase();
             const isCloudApi = !platformUpper || platformUpper === 'CLOUD_API';
-            const isCodeOk = codeVerUpper !== 'NOT_VERIFIED';
-            const isConnected = (statusUpper ? statusUpper === 'CONNECTED' : true) && isCloudApi && isCodeOk;
+            const isConnected = (statusUpper ? statusUpper === 'CONNECTED' : true) && isCloudApi;
             phoneConnectionState = {
                 checked: true,
                 connected: isConnected,

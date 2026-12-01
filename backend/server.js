@@ -441,7 +441,7 @@ app.get('/api', (req, res) => {
   res.json({ 
     success: true, 
     message: 'AutoWorkshop Pro API is running.',
-    version: 'production-v2.8.0-vehicle-photos-pdf-cors-audit',
+    version: 'production-v2.8.1-cloud-api-connected',
     description: 'Official WhatsApp Cloud API (+91 91771 77509, Phone ID: 1372086429332074, WABA: 1185500474138946), single-PDF vehicle photo delivery, strict customer phone resolution, and production CORS'
   });
 });
