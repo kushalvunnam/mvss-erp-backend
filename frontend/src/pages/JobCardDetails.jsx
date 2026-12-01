@@ -320,7 +320,7 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
     checkCustomerSession(customerPhone);
   };
 
-  const handleSendWhatsAppPhotos = async (queueReengagement = false) => {
+  const handleSendWhatsAppPhotos = async () => {
     if (selectedPhotoIds.size === 0) {
       alert('Please select at least one photo to share on WhatsApp.');
       return;
@@ -330,15 +330,14 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
       return;
     }
 
+    const sendAction = sessionInfo?.active ? 'direct' : 'send_direct';
     setIsSendingWhatsApp(true);
     setWhatsAppSendStatus({
       success: true,
-      status: queueReengagement ? 'template_submitted' : 'photos_submitted',
-      message: queueReengagement
-        ? 'Template submitted to Meta & queueing selected photos...'
-        : 'Photos submitting to Meta WhatsApp Cloud API...'
+      status: 'photos_submitted',
+      message: 'Photos submitting to Meta WhatsApp Cloud API...'
     });
-    setLiveDeliveryStatus(queueReengagement ? 'template_submitted' : 'sending');
+    setLiveDeliveryStatus('sending');
 
     const targetId = jc?._id || jcId || jc?.jobCardNo;
     try {
@@ -353,49 +352,26 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
           photoIds: Array.from(selectedPhotoIds),
           phone: whatsAppRecipientPhone.trim(),
           customMessage: whatsAppCustomMessage.trim(),
-          action: queueReengagement ? 'send_template_and_queue' : 'direct'
+          action: sendAction
         })
       });
 
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
-        if (data.status === 'pending_session') {
-          setLiveDeliveryStatus('pending_session');
-          setWhatsAppSendStatus({
-            success: true,
-            status: 'pending_session',
-            message: data.message || 'Template accepted by Meta. Photos queued — waiting for customer reply.'
-          });
-          pollPhotoDeliveryStatus(1);
-        } else {
-          // Standard accepted response (NEVER displayed as delivered until webhook!)
-          setLiveDeliveryStatus('accepted');
-          setWhatsAppSendStatus({
-            success: true,
-            status: 'accepted',
-            message: 'Photos submitted to Meta. Awaiting Meta delivery confirmation webhook...'
-          });
-          pollPhotoDeliveryStatus(1);
-        }
+        setLiveDeliveryStatus('accepted');
+        setWhatsAppSendStatus({
+          success: true,
+          status: 'accepted',
+          message: 'Photos submitted to Meta. Awaiting Meta delivery confirmation webhook...'
+        });
+        pollPhotoDeliveryStatus(1);
 
         if (data.whatsappHistory) {
           setJc(prev => ({ ...prev, whatsappHistory: data.whatsappHistory }));
         }
         setSelectedPhotoIds(new Set());
       } else {
-        const isSessionExpired = res.status === 409 || data.sessionExpired;
-        const errMessage = isSessionExpired
-          ? 'Customer WhatsApp session has expired. Please use an approved WhatsApp template to contact the customer.'
-          : (data.error || data.message || 'Failed to dispatch photos on WhatsApp.');
-        
-        if (isSessionExpired) {
-          setSessionInfo({
-            active: false,
-            reason: errMessage
-          });
-        }
-
-        // Keep durable queue history visible in UI even when template fails
+        const errMessage = data.error || data.message || 'Failed to dispatch photos on WhatsApp.';
         if (data.whatsappHistory) {
           setJc(prev => ({ ...prev, whatsappHistory: data.whatsappHistory }));
         }
@@ -405,7 +381,7 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
           success: false,
           status: 'failed',
           queuePreserved: Boolean(data.queuePreserved),
-          sessionExpired: isSessionExpired,
+          sessionExpired: Boolean(res.status === 409 || data.sessionExpired),
           message: errMessage,
           results: data.results || []
         });
@@ -4254,28 +4230,16 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
             </div>
 
             {/* 24-Hour Session Status Banner */}
-            {sessionInfo && (
-              sessionInfo.active ? (
-                <div className="p-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-200 flex items-center justify-between">
-                  <div className="flex items-center gap-2 font-bold">
-                    <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
-                    <span>Customer 24-Hour WhatsApp Session Active</span>
-                  </div>
-                  <span className="text-[10px] font-mono font-black text-emerald-600 dark:text-emerald-400">
-                    Expires in ~{sessionInfo.hoursRemaining}h
-                  </span>
+            {sessionInfo && sessionInfo.active && (
+              <div className="p-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-200 flex items-center justify-between">
+                <div className="flex items-center gap-2 font-bold">
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></span>
+                  <span>Customer 24-Hour WhatsApp Session Active</span>
                 </div>
-              ) : (
-                <div className="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 text-xs text-amber-900 dark:text-amber-200 space-y-2">
-                  <div className="flex items-start gap-2 font-black leading-snug">
-                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                    <span>Customer WhatsApp session has expired. Please use an approved WhatsApp template to contact the customer.</span>
-                  </div>
-                  <p className="text-[11px] text-amber-800/80 dark:text-amber-300/80 pl-6 leading-relaxed">
-                    Per WhatsApp Cloud API policies, direct vehicle photos can only be sent within 24 hours of a customer reply. You can dispatch an approved utility notification to invite the customer's reply. Once they reply, selected photos will be delivered automatically.
-                  </p>
-                </div>
-              )
+                <span className="text-[10px] font-mono font-black text-emerald-600 dark:text-emerald-400">
+                  Expires in ~{sessionInfo.hoursRemaining}h
+                </span>
+              </div>
             )}
 
             {/* Meta Template & Sender Connection Status Banner */}
@@ -4295,33 +4259,38 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                   </div>
                 )}
 
-                {sessionInfo && !sessionInfo.active && (
-                  <div className={`p-3 rounded-2xl border text-xs flex items-center justify-between ${
-                    templateStatusInfo.approved
-                      ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
-                      : 'bg-rose-50 dark:bg-rose-950/30 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200'
-                  }`}>
-                    <div className="flex items-center gap-2">
-                      <span className={`w-2.5 h-2.5 rounded-full ${templateStatusInfo.approved ? 'bg-emerald-500' : 'bg-rose-500 animate-pulse'}`}></span>
-                      <div>
-                        <div className="font-extrabold flex items-center gap-1.5">
-                          <span>Meta Template:</span>
-                          <code className="font-mono text-[11px] font-black">{templateStatusInfo.templateName || 'mvss_vehicle_photos_available'}</code>
-                        </div>
-                        <p className="text-[10px] opacity-80 mt-0.5">
-                          {templateStatusInfo.reason}
-                        </p>
-                      </div>
-                    </div>
-                    <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider shrink-0 ${
-                      templateStatusInfo.approved
-                        ? 'bg-emerald-200 dark:bg-emerald-900 text-emerald-900 dark:text-emerald-100'
-                        : 'bg-rose-200 dark:bg-rose-900 text-rose-900 dark:text-rose-100'
+                {sessionInfo && !sessionInfo.active && (() => {
+                  const directTmpl = templateStatusInfo.directPhotoTemplate || templateStatusInfo;
+                  return (
+                    <div className={`p-3 rounded-2xl border text-xs flex items-center justify-between ${
+                      directTmpl.approved
+                        ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                        : 'bg-rose-50 dark:bg-rose-950/30 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200'
                     }`}>
-                      {templateStatusInfo.approved ? 'APPROVED' : 'Template Not Approved'}
-                    </span>
-                  </div>
-                )}
+                      <div className="flex items-center gap-2">
+                        <span className={`w-2.5 h-2.5 rounded-full ${directTmpl.approved ? 'bg-emerald-500' : 'bg-rose-500 animate-pulse'}`}></span>
+                        <div>
+                          <div className="font-extrabold flex items-center gap-1.5">
+                            <span>Direct Photo Template:</span>
+                            <code className="font-mono text-[11px] font-black">{directTmpl.templateName || 'mvss_vehicle_photo_direct'}</code>
+                          </div>
+                          <p className="text-[10px] opacity-80 mt-0.5">
+                            {directTmpl.approved
+                              ? 'Approved for direct vehicle photo delivery in WhatsApp (no customer reply required).'
+                              : directTmpl.reason}
+                          </p>
+                        </div>
+                      </div>
+                      <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider shrink-0 ${
+                        directTmpl.approved
+                          ? 'bg-emerald-200 dark:bg-emerald-900 text-emerald-900 dark:text-emerald-100'
+                          : 'bg-rose-200 dark:bg-rose-900 text-rose-900 dark:text-rose-100'
+                      }`}>
+                        {directTmpl.approved ? 'APPROVED' : (directTmpl.status || 'NOT APPROVED')}
+                      </span>
+                    </div>
+                  );
+                })()}
               </div>
             )}
 
@@ -4380,32 +4349,20 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                   className="flex items-center justify-center gap-2 px-5 py-2.5 bg-slate-200 dark:bg-slate-800 text-slate-500 rounded-xl text-xs font-bold uppercase tracking-wider cursor-not-allowed"
                 >
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Checking 24h Window...</span>
-                </button>
-              ) : sessionInfo && !sessionInfo.active && liveDeliveryStatus !== 'pending_session' ? (
-                <button
-                  type="button"
-                  onClick={() => handleSendWhatsAppPhotos(true)}
-                  disabled={isSendingWhatsApp || !whatsAppRecipientPhone.trim() || selectedPhotoIds.size === 0 || (templateStatusInfo && !templateStatusInfo.approved)}
-                  className="flex items-center justify-center gap-2 px-5 py-2.5 bg-amber-600 hover:bg-amber-700 disabled:bg-slate-300 dark:disabled:bg-slate-800 text-white disabled:text-slate-500 rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md hover:shadow-lg disabled:shadow-none cursor-pointer disabled:cursor-not-allowed"
-                >
-                  {isSendingWhatsApp ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Sending Template...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Send className="w-4 h-4" />
-                      <span>Send Photo Template & Queue Photos</span>
-                    </>
-                  )}
+                  <span>Checking WhatsApp Status...</span>
                 </button>
               ) : (
                 <button
                   type="button"
-                  onClick={() => handleSendWhatsAppPhotos(false)}
-                  disabled={isSendingWhatsApp || !whatsAppRecipientPhone.trim() || selectedPhotoIds.size === 0 || liveDeliveryStatus === 'delivered' || liveDeliveryStatus === 'read'}
+                  onClick={() => handleSendWhatsAppPhotos()}
+                  disabled={
+                    isSendingWhatsApp ||
+                    !whatsAppRecipientPhone.trim() ||
+                    selectedPhotoIds.size === 0 ||
+                    liveDeliveryStatus === 'delivered' ||
+                    liveDeliveryStatus === 'read' ||
+                    (!sessionInfo?.active && templateStatusInfo?.directPhotoTemplate && !templateStatusInfo.directPhotoTemplate.approved)
+                  }
                   className="flex items-center justify-center gap-2 px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 dark:disabled:bg-slate-800 text-white disabled:text-slate-500 rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md hover:shadow-lg disabled:shadow-none cursor-pointer disabled:cursor-not-allowed"
                 >
                   {isSendingWhatsApp ? (

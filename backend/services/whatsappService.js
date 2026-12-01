@@ -662,6 +662,26 @@ const CANONICAL_TEMPLATES = {
             }
         ]
     },
+    'mvss_vehicle_photo_direct': {
+        name: 'mvss_vehicle_photo_direct',
+        category: 'UTILITY',
+        language: 'en',
+        paramCount: 3,
+        headerFormat: 'IMAGE',
+        variableMapping: ['Customer Name', 'Vehicle Number', 'Job Card Reference'],
+        automationKey: 'vehicle_photos',
+        components: [
+            {
+                type: 'HEADER',
+                format: 'IMAGE'
+            },
+            {
+                type: 'BODY',
+                text: 'Dear {{1}},\n\nPlease find your vehicle photo for {{2}} (Job Card No: {{3}}) from MVSS Automobiles.\n\nThank you,\nMVSS Automobiles',
+                example: { body_text: [['Valued Customer', 'TS09EA1234', 'MVSS/JC/26-27/053']] }
+            }
+        ]
+    },
     'mvss_service_remainder': {
         name: 'mvss_service_remainder',
         category: 'UTILITY',
@@ -954,12 +974,10 @@ const verifyWebhookSignature = (rawBody, signatureHeader) => {
 };
 
 /**
- * Checks the live Meta approval status of the vehicle photo re-engagement template
- * (mvss_vehicle_photos_available) under official WABA 1185500474138946.
+ * Evaluates live Meta approval and sender readiness for a given photo template name.
  */
-const getPhotoTemplateStatus = () => {
-    const photoTemplateName = process.env.META_WA_PHOTO_TEMPLATE || 'mvss_vehicle_photos_available';
-    const spec = resolveTemplateSpec(photoTemplateName);
+const buildTemplateStatusSummary = (templateName) => {
+    const spec = resolveTemplateSpec(templateName);
     const hasLiveSyncRun = (dynamicTemplateMap.size > 0 || pendingTemplateMap.size > 0 || rejectedTemplateMap.size > 0);
     const status = spec?.status ? String(spec.status).toUpperCase() : (hasLiveSyncRun ? 'NOT_REGISTERED' : 'UNVERIFIED');
     const isApproved = status === 'APPROVED';
@@ -970,29 +988,46 @@ const getPhotoTemplateStatus = () => {
 
     let reason = 'Template approved and ready for customer dispatch.';
     if (status === 'PENDING') {
-        reason = `Template '${photoTemplateName}' is currently pending Meta approval under WABA ${wabaId}. Photo dispatch is disabled.`;
+        reason = `Template '${templateName}' is currently pending Meta approval under WABA ${wabaId}. Photo dispatch is disabled.`;
     } else if (status === 'REJECTED') {
-        reason = `Template '${photoTemplateName}' was rejected by Meta under WABA ${wabaId} (${spec?.rejectedReason || 'Policy violation'}). Photo dispatch is disabled.`;
+        reason = `Template '${templateName}' was rejected by Meta under WABA ${wabaId} (${spec?.rejectedReason || 'Policy violation'}). Photo dispatch is disabled.`;
     } else if (status === 'NOT_REGISTERED' || !spec) {
-        reason = `Template '${photoTemplateName}' is not registered under WABA ${wabaId}. Photo dispatch is disabled.`;
+        reason = `Template '${templateName}' is not registered under WABA ${wabaId}. Photo dispatch is disabled.`;
     } else if (status === 'UNVERIFIED') {
-        reason = `Live Meta template status for '${photoTemplateName}' has not yet been verified against WABA ${wabaId}.`;
+        reason = `Live Meta template status for '${templateName}' has not yet been verified against WABA ${wabaId}.`;
     } else if (phoneDisconnected) {
-        reason = `Template '${photoTemplateName}' is APPROVED in WABA ${wabaId}, but sender +91 91771 77509 (Phone ID ${getEffectivePhoneNumberId()}) is currently ${phoneConnectionState.status || 'DISCONNECTED'} on Meta (${phoneConnectionState.platformType || 'ON_PREMISE'} / ${phoneConnectionState.codeVerificationStatus || 'NOT_VERIFIED'}).`;
+        reason = `Template '${templateName}' is APPROVED in WABA ${wabaId}, but sender +91 91771 77509 (Phone ID ${getEffectivePhoneNumberId()}) is currently ${phoneConnectionState.status || 'DISCONNECTED'} on Meta (${phoneConnectionState.platformType || 'ON_PREMISE'} / ${phoneConnectionState.codeVerificationStatus || 'NOT_VERIFIED'}).`;
     }
 
     return {
-        templateName: photoTemplateName,
+        templateName,
         status,
         approved: isApproved,
+        headerFormat: spec?.headerFormat || null,
         language: spec?.language || 'en',
         category: spec?.category || 'UTILITY',
         paramCount: spec?.paramCount ?? 3,
         bodyText: spec?.bodyText || null,
         rejectedReason: spec?.rejectedReason || (status === 'REJECTED' ? 'Rejected by Meta' : null),
         canSend: isApproved && !phoneDisconnected,
-        reason,
-        wabaId,
+        reason
+    };
+};
+
+/**
+ * Checks the live Meta approval status of the vehicle photo templates
+ * (mvss_vehicle_photos_available and mvss_vehicle_photo_direct) under official WABA 1185500474138946.
+ */
+const getPhotoTemplateStatus = () => {
+    const photoTemplateName = process.env.META_WA_PHOTO_TEMPLATE || 'mvss_vehicle_photos_available';
+    const directPhotoTemplateName = process.env.META_WA_DIRECT_PHOTO_TEMPLATE || 'mvss_vehicle_photo_direct';
+    const baseSummary = buildTemplateStatusSummary(photoTemplateName);
+    const directSummary = buildTemplateStatusSummary(directPhotoTemplateName);
+
+    return {
+        ...baseSummary,
+        directPhotoTemplate: directSummary,
+        wabaId: getEffectiveWabaId(),
         phoneNumberId: getEffectivePhoneNumberId(),
         senderPhone: getEffectiveSenderPhone(),
         phoneConnection: { ...phoneConnectionState }
@@ -2351,6 +2386,51 @@ const sendImageMessage = async ({
     }
 };
 
+const SAMPLE_VEHICLE_JPEG_BASE64 = '/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCABAAEADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD8qqKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKAP/2Q==';
+
+/**
+ * Shared Meta Resumable Upload API helper for registering media-header templates (DOCUMENT / IMAGE).
+ */
+const uploadSampleMediaHandle = async ({ buffer, fileType, fileName, token }, customAxios = axios) => {
+    let appId = process.env.META_WA_APP_ID;
+    if (!appId) {
+        try {
+            const appRes = await customAxios.get(`${GRAPH_API_BASE_URL}/app`, {
+                headers: { 'Authorization': `Bearer ${token}` }
+            });
+            appId = appRes.data?.id;
+        } catch (_) {}
+    }
+    if (!appId) {
+        try {
+            const debugRes = await customAxios.get(`${GRAPH_API_BASE_URL}/debug_token?input_token=${token}&access_token=${token}`);
+            appId = debugRes.data?.data?.app_id;
+        } catch (_) {}
+    }
+    if (!appId) {
+        appId = '1055103783590985';
+    }
+
+    const sessionRes = await customAxios.post(
+        `${GRAPH_API_BASE_URL}/${appId}/uploads?file_length=${buffer.length}&file_type=${encodeURIComponent(fileType)}&file_name=${encodeURIComponent(fileName)}`,
+        null,
+        { headers: { 'Authorization': `Bearer ${token}` } }
+    );
+    const uploadSessionId = sessionRes.data?.id;
+    const uploadBinaryRes = await customAxios.post(
+        `${GRAPH_API_BASE_URL}/${uploadSessionId}`,
+        buffer,
+        {
+            headers: {
+                'Authorization': `OAuth ${token}`,
+                'file_offset': 0,
+                'Content-Type': 'application/octet-stream'
+            }
+        }
+    );
+    return uploadBinaryRes.data?.h || null;
+};
+
 /**
  * Create/register the Customer Estimate Document Template with Meta Graph API
  */
@@ -2365,54 +2445,14 @@ const createDocumentTemplate = async (customAxios = axios) => {
         const samplePdfContent = '%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\nxref\n0 4\n0000000000 65535 f \n0000000010 00000 n \n0000000060 00000 n \n0000000117 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF';
         const samplePdf = Buffer.from(samplePdfContent, 'utf-8');
 
-        // Determine Meta App ID
-        let appId = process.env.META_WA_APP_ID;
-        if (!appId) {
-            try {
-                const appRes = await customAxios.get(`${GRAPH_API_BASE_URL}/app`, {
-                    headers: { 'Authorization': `Bearer ${token}` }
-                });
-                appId = appRes.data?.id;
-                console.log(`[WhatsApp] Discovered Meta App ID via /app: ${appId}`);
-            } catch (appErr) {
-                console.warn('[WhatsApp] Could not determine appId from /app:', appErr.message);
-            }
-        }
-        if (!appId) {
-            try {
-                const debugRes = await customAxios.get(`${GRAPH_API_BASE_URL}/debug_token?input_token=${token}&access_token=${token}`);
-                appId = debugRes.data?.data?.app_id;
-            } catch (debugErr) {
-                console.warn('[WhatsApp] Could not determine appId from debug_token:', debugErr.message);
-            }
-        }
-
         let headerHandle = null;
         try {
-            // Create upload session via Resumable Upload API
-            console.log(`[WhatsApp] Creating Meta upload session for document header example (App: ${appId})...`);
-            const sessionRes = await customAxios.post(
-                `${GRAPH_API_BASE_URL}/${appId}/uploads?file_length=${samplePdf.length}&file_type=application/pdf&file_name=sample_estimate.pdf`,
-                null,
-                { headers: { 'Authorization': `Bearer ${token}` } }
-            );
-            const uploadSessionId = sessionRes.data?.id;
-
-            // Upload binary data to upload session to obtain header_handle
-            console.log(`[WhatsApp] Uploading sample PDF binary to session ${uploadSessionId}...`);
-            const uploadBinaryRes = await customAxios.post(
-                `${GRAPH_API_BASE_URL}/${uploadSessionId}`,
-                samplePdf,
-                {
-                    headers: {
-                        'Authorization': `OAuth ${token}`,
-                        'file_offset': 0,
-                        'Content-Type': 'application/octet-stream'
-                    }
-                }
-            );
-            headerHandle = uploadBinaryRes.data?.h;
-            console.log(`[WhatsApp] Obtained Meta header_handle: ${headerHandle}`);
+            headerHandle = await uploadSampleMediaHandle({
+                buffer: samplePdf,
+                fileType: 'application/pdf',
+                fileName: 'sample_estimate.pdf',
+                token
+            }, customAxios);
         } catch (handleErr) {
             console.warn('[WhatsApp] Resumable upload note:', handleErr.response?.data || handleErr.message);
         }
@@ -2465,6 +2505,68 @@ const createDocumentTemplate = async (customAxios = axios) => {
 };
 
 /**
+ * Create/register the Direct Image-Header Vehicle Photo Utility Template (no customer reply required)
+ */
+const createDirectPhotoTemplate = async (customAxios = axios) => {
+    const token = process.env.META_WA_ACCESS_TOKEN;
+    const wabaId = getEffectiveWabaId();
+    if (!token || !wabaId) {
+        return { success: false, error: 'Meta credentials missing (META_WA_ACCESS_TOKEN or META_WA_BUSINESS_ACCOUNT_ID)' };
+    }
+
+    try {
+        const sampleJpeg = Buffer.from(SAMPLE_VEHICLE_JPEG_BASE64, 'base64');
+        let headerHandle = null;
+        try {
+            headerHandle = await uploadSampleMediaHandle({
+                buffer: sampleJpeg,
+                fileType: 'image/jpeg',
+                fileName: 'sample_vehicle.jpg',
+                token
+            }, customAxios);
+        } catch (handleErr) {
+            console.warn('[WhatsApp] Direct photo template resumable upload note:', handleErr.response?.data || handleErr.message);
+        }
+
+        const headerComponent = {
+            type: 'HEADER',
+            format: 'IMAGE'
+        };
+        if (headerHandle) {
+            headerComponent.example = { header_handle: [headerHandle] };
+        }
+
+        const spec = CANONICAL_TEMPLATES.mvss_vehicle_photo_direct;
+        const payload = {
+            name: spec.name,
+            category: 'UTILITY',
+            language: 'en',
+            components: [
+                headerComponent,
+                spec.components[1]
+            ]
+        };
+
+        const response = await customAxios.post(
+            `${GRAPH_API_BASE_URL}/${wabaId}/message_templates`,
+            payload,
+            {
+                headers: {
+                    'Authorization': `Bearer ${token}`,
+                    'Content-Type': 'application/json'
+                }
+            }
+        );
+        console.log('[WhatsApp] Direct photo IMAGE-header template submission response:', response.data);
+        return { success: true, data: response.data };
+    } catch (err) {
+        const details = getMetaErrorDetails(err);
+        console.warn('[WhatsApp] Direct photo template registration note:', details.formatted);
+        return { success: false, error: details.formatted, details };
+    }
+};
+
+/**
  * Register all missing canonical ERP templates with Meta WhatsApp Business Account (WABA).
  * Uses category 'UTILITY' and language 'en'. Does NOT create duplicate templates.
  */
@@ -2510,6 +2612,20 @@ const registerMissingTemplates = async (customAxios = axios) => {
             
             // Build template payload
             let components = tmpl.components;
+            if (tmpl.headerFormat === 'IMAGE' && name === 'mvss_vehicle_photo_direct') {
+                const imgTplRes = await createDirectPhotoTemplate(customAxios);
+                if (imgTplRes.success) {
+                    summary.newlySubmitted.push({
+                        name,
+                        id: imgTplRes.data?.id,
+                        status: imgTplRes.data?.status || 'PENDING',
+                        category: imgTplRes.data?.category || 'UTILITY'
+                    });
+                } else {
+                    summary.failed.push({ name, error: imgTplRes.error });
+                }
+                continue;
+            }
             // If it's a document template and header has no example, create via createDocumentTemplate
             if (tmpl.headerFormat === 'DOCUMENT' && name === 'mvss_customer_estimate_doc') {
                 const docRes = await createDocumentTemplate(customAxios);
@@ -2632,6 +2748,7 @@ module.exports = {
     syncMetaTemplates,
     subscribeWebhookApp,
     createDocumentTemplate,
+    createDirectPhotoTemplate,
     registerMissingTemplates,
     getMetaErrorDetails,
     resolveTemplateSpec,

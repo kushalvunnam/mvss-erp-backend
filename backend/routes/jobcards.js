@@ -865,7 +865,7 @@ async function handleSendWhatsappPhotos(req, res) {
     const vehicleNumber = vehicleRecord.vehicleNumber || jobCard.vehicleDetails?.vehicleNumber || 'Vehicle';
 
     // 1. Validate customer contact eligibility
-    const { validateCustomerContact, sendImageMessage, sendTemplateMessage, getCustomerSessionStatus, getPhotoTemplateStatus } = require('../services/whatsappService');
+    const { validateCustomerContact, sendImageMessage, sendTemplateMessage, uploadMediaToMeta, getCustomerSessionStatus, getPhotoTemplateStatus } = require('../services/whatsappService');
     const contactCheck = validateCustomerContact(customerRecord, recipientPhone);
     if (!contactCheck.valid) {
       return res.status(400).json({
@@ -922,8 +922,9 @@ async function handleSendWhatsappPhotos(req, res) {
     // 3. Verify customer 24-hour service window
     const sessionStatus = await getCustomerSessionStatus(contactCheck.phone);
     const isQueueRequested = action === 'send_template_and_queue';
+    const isDirectTemplateRequested = action === 'send_direct';
 
-    if (!sessionStatus.active && !isQueueRequested) {
+    if (!sessionStatus.active && !isQueueRequested && !isDirectTemplateRequested) {
       console.warn(`[WhatsApp Photo Send] 24-hour session expired for ${contactCheck.masked}. Blocking free-form media message.`);
       return res.status(409).json({
         success: false,
@@ -932,6 +933,24 @@ async function handleSendWhatsappPhotos(req, res) {
         error: 'Customer WhatsApp session has expired. Please use an approved WhatsApp template to contact the customer.',
         sessionDetails: sessionStatus
       });
+    }
+
+    // 3b. Direct IMAGE-header utility template dispatch when 24h session is expired (NO customer reply required)
+    let useDirectImageTemplate = false;
+    let directTemplateStatus = null;
+    if (!sessionStatus.active && isDirectTemplateRequested) {
+      directTemplateStatus = getPhotoTemplateStatus()?.directPhotoTemplate;
+      if (!directTemplateStatus || !directTemplateStatus.approved) {
+        return res.status(400).json({
+          success: false,
+          directTemplatePending: true,
+          templateName: directTemplateStatus?.templateName || 'mvss_vehicle_photo_direct',
+          templateStatus: directTemplateStatus?.status || 'NOT_REGISTERED',
+          rejectedReason: directTemplateStatus?.rejectedReason || null,
+          error: directTemplateStatus?.reason || "Direct photo utility template 'mvss_vehicle_photo_direct' is not yet approved on Meta WABA."
+        });
+      }
+      useDirectImageTemplate = true;
     }
 
     // 4. Handle expired session with dedicated approved utility template & durable queueing
@@ -1139,18 +1158,62 @@ async function handleSendWhatsappPhotos(req, res) {
           photoExists
         });
 
-        const sendRes = await sendImageMessage({
-          to: contactCheck.phone,
-          imageUrl: media.finalUrl,
-          imageBuffer: media.buffer,
-          filename: media.filename || photo.originalName || `vehicle_photo_${i + 1}.jpg`,
-          mimeType: media.mimeType || 'image/jpeg',
-          caption: captionText,
-          recipientName: customerName,
-          relatedEntity: jobCard._id,
-          onModel: 'JobCard',
-          idempotencyKey
-        });
+        let sendRes = null;
+        if (useDirectImageTemplate) {
+          let headerImageParam = null;
+          if (media.buffer) {
+            const upRes = await uploadMediaToMeta({
+              buffer: media.buffer,
+              filename: media.filename || photo.originalName || `vehicle_photo_${i + 1}.jpg`,
+              mimeType: media.mimeType || 'image/jpeg'
+            });
+            if (upRes?.success && upRes.mediaId) {
+              headerImageParam = { type: 'image', image: { id: upRes.mediaId } };
+            }
+          }
+          if (!headerImageParam && media.finalUrl) {
+            headerImageParam = { type: 'image', image: { link: media.finalUrl } };
+          }
+          if (!headerImageParam) {
+            throw new Error('Could not upload photo media to Meta for direct image template.');
+          }
+          const photoRefLabel = selectedPhotos.length > 1
+            ? `${jobCardNumber} (${i + 1}/${selectedPhotos.length})`
+            : jobCardNumber;
+          sendRes = await sendTemplateMessage({
+            to: contactCheck.phone,
+            templateName: directTemplateStatus.templateName,
+            languageCode: directTemplateStatus.language || 'en',
+            components: [
+              { type: 'header', parameters: [headerImageParam] },
+              {
+                type: 'body',
+                parameters: [
+                  { type: 'text', text: customerName },
+                  { type: 'text', text: vehicleNumber },
+                  { type: 'text', text: photoRefLabel }
+                ]
+              }
+            ],
+            recipientName: customerName,
+            relatedEntity: jobCard._id,
+            onModel: 'JobCard',
+            idempotencyKey
+          });
+        } else {
+          sendRes = await sendImageMessage({
+            to: contactCheck.phone,
+            imageUrl: media.finalUrl,
+            imageBuffer: media.buffer,
+            filename: media.filename || photo.originalName || `vehicle_photo_${i + 1}.jpg`,
+            mimeType: media.mimeType || 'image/jpeg',
+            caption: captionText,
+            recipientName: customerName,
+            relatedEntity: jobCard._id,
+            onModel: 'JobCard',
+            idempotencyKey
+          });
+        }
 
         results.push({
           photoId,

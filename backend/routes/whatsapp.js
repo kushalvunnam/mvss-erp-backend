@@ -1000,6 +1000,23 @@ router.post('/setup-document-template', auth, restrictTo('Admin', 'Super Admin')
     }
 });
 
+// Register / Setup Direct Image-Header Vehicle Photo Template with Meta Graph API (no reply required)
+router.post('/setup-direct-photo-template', auth, restrictTo('Admin', 'Super Admin'), async (req, res) => {
+    try {
+        const { createDirectPhotoTemplate } = require('../services/whatsappService');
+        const result = await createDirectPhotoTemplate();
+        await syncMetaTemplates();
+        if (result.success) {
+            return res.json({ success: true, message: 'Direct image-header photo template submitted to Meta for approval.', result: result.data });
+        } else {
+            return res.status(400).json({ success: false, error: result.error, details: result.details });
+        }
+    } catch (err) {
+        console.error('[WhatsApp] setup-direct-photo-template error:', err);
+        return res.status(500).json({ error: err.message || 'Failed to setup direct photo template' });
+    }
+});
+
 // Submit all missing canonical ERP templates to Meta WABA and synchronize statuses
 router.post('/sync-missing-templates', auth, restrictTo('Admin', 'Super Admin'), async (req, res) => {
     try {
