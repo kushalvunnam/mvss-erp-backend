@@ -493,6 +493,8 @@ router.post('/webhook', async (req, res) => {
                                         const totalPhotos = queueItem.items.length;
                                         const batchKey = queueItem._id || queueItem.templateMessageId || (queueItem.templateSubmittedAt ? new Date(queueItem.templateSubmittedAt).getTime() : Date.now());
 
+                                        const canAtomicPersist = mongoose.isValidObjectId(jc._id) && mongoose.isValidObjectId(queueItem._id);
+
                                         for (let pIdx = 0; pIdx < totalPhotos; pIdx++) {
                                             const item = queueItem.items[pIdx];
                                             // Skip already submitted/delivered photos for webhook retry safety
@@ -534,49 +536,97 @@ router.post('/webhook', async (req, res) => {
                                                     idempotencyKey: `auto_photo_${jc._id}_${item.photoId || pIdx}_${batchKey}`
                                                 });
                                                 if (imgRes && imgRes.messageId) {
+                                                    const itemSentAt = new Date();
                                                     item.status = 'sent';
                                                     item.messageId = imgRes.messageId;
-                                                    item.sentAt = new Date();
+                                                    item.sentAt = itemSentAt;
                                                     item.error = null;
                                                     sentWamids.push(imgRes.messageId);
+                                                    // Persist item messageId & sent status immediately in MongoDB so early delivery webhooks never race with later uploads
+                                                    if (canAtomicPersist) {
+                                                        await JobCard.updateOne(
+                                                            { _id: jc._id, 'whatsappHistory._id': queueItem._id },
+                                                            {
+                                                                $set: {
+                                                                    [`whatsappHistory.$.items.${pIdx}.status`]: 'sent',
+                                                                    [`whatsappHistory.$.items.${pIdx}.messageId`]: imgRes.messageId,
+                                                                    [`whatsappHistory.$.items.${pIdx}.sentAt`]: itemSentAt,
+                                                                    [`whatsappHistory.$.items.${pIdx}.error`]: null
+                                                                },
+                                                                $addToSet: { 'whatsappHistory.$.messageIds': imgRes.messageId }
+                                                            }
+                                                        );
+                                                    }
                                                 } else {
+                                                    const failAt = new Date();
                                                     item.status = 'failed';
                                                     item.error = 'Meta API did not return a message ID.';
-                                                    item.failedAt = new Date();
+                                                    item.failedAt = failAt;
+                                                    if (canAtomicPersist) {
+                                                        await JobCard.updateOne(
+                                                            { _id: jc._id, 'whatsappHistory._id': queueItem._id },
+                                                            {
+                                                                $set: {
+                                                                    [`whatsappHistory.$.items.${pIdx}.status`]: 'failed',
+                                                                    [`whatsappHistory.$.items.${pIdx}.error`]: item.error,
+                                                                    [`whatsappHistory.$.items.${pIdx}.failedAt`]: failAt
+                                                                }
+                                                            }
+                                                        );
+                                                    }
                                                 }
                                             } catch (autoSendErr) {
                                                 console.error('[WhatsApp Webhook] Auto-deliver photo error:', autoSendErr.message);
+                                                const failAt = new Date();
                                                 item.status = 'failed';
                                                 item.error = autoSendErr.message || 'Dispatch failed';
-                                                item.failedAt = new Date();
+                                                item.failedAt = failAt;
+                                                if (canAtomicPersist) {
+                                                    await JobCard.updateOne(
+                                                        { _id: jc._id, 'whatsappHistory._id': queueItem._id },
+                                                        {
+                                                            $set: {
+                                                                [`whatsappHistory.$.items.${pIdx}.status`]: 'failed',
+                                                                [`whatsappHistory.$.items.${pIdx}.error`]: item.error,
+                                                                [`whatsappHistory.$.items.${pIdx}.failedAt`]: failAt
+                                                            }
+                                                        }
+                                                    );
+                                                }
                                             }
                                         }
 
-                                        queueItem.autoDeliveredAt = new Date();
-                                        queueItem.sentAt = new Date();
-                                        queueItem.messageIds = sentWamids;
-                                        queueItem.messageId = sentWamids[0] || queueItem.messageId;
+                                        // Reload latest subdocument in real MongoDB so webhook delivered/read updates received during multi-photo upload are preserved
+                                        const freshJc = canAtomicPersist ? await JobCard.findById(jc._id) : null;
+                                        const freshQueue = (freshJc && typeof freshJc.whatsappHistory?.id === 'function' ? freshJc.whatsappHistory.id(queueItem._id) : null) || queueItem;
+                                        const freshItems = freshQueue.items || queueItem.items || [];
+                                        const failedItems = freshItems.filter(i => i.status === 'failed');
+                                        const allItemsRead = freshItems.length > 0 && freshItems.every(i => i.status === 'read');
+                                        const allItemsDelivered = freshItems.length > 0 && freshItems.every(i => i.status === 'delivered' || i.status === 'read');
 
-                                        const failedItems = queueItem.items.filter(i => i.status === 'failed');
+                                        freshQueue.autoDeliveredAt = new Date();
+                                        freshQueue.sentAt = new Date();
+                                        freshQueue.messageIds = sentWamids;
+                                        freshQueue.messageId = sentWamids[0] || freshQueue.messageId;
+
                                         if (sentWamids.length === totalPhotos && totalPhotos > 0 && failedItems.length === 0) {
-                                            // Accepted/submitted to Meta — awaiting delivery webhook before marking delivered
-                                            queueItem.status = 'accepted';
-                                            queueItem.error = null;
-                                            queueItem.errorMessage = null;
-                                            await jc.save();
-                                            console.log(`[WhatsApp Webhook] All ${sentWamids.length} queued photo(s) submitted to Meta for ${fromPhone} (Job Card ${jcNo}). Awaiting delivery webhook.`);
+                                            freshQueue.status = allItemsRead ? 'read' : (allItemsDelivered ? 'delivered' : 'accepted');
+                                            freshQueue.error = null;
+                                            freshQueue.errorMessage = null;
+                                            await (freshJc || jc).save();
+                                            console.log(`[WhatsApp Webhook] All ${sentWamids.length} queued photo(s) submitted to Meta for ${fromPhone} (Job Card ${jcNo}). Current status: ${freshQueue.status}.`);
                                         } else if (sentWamids.length > 0) {
-                                            queueItem.status = 'partial';
-                                            queueItem.error = `Submitted ${sentWamids.length} of ${totalPhotos} photos; ${failedItems.length} failed (${failedItems.map(f => f.error).filter(Boolean).join('; ')}).`;
-                                            queueItem.errorMessage = queueItem.error;
-                                            await jc.save();
+                                            freshQueue.status = 'partial';
+                                            freshQueue.error = `Submitted ${sentWamids.length} of ${totalPhotos} photos; ${failedItems.length} failed (${failedItems.map(f => f.error).filter(Boolean).join('; ')}).`;
+                                            freshQueue.errorMessage = freshQueue.error;
+                                            await (freshJc || jc).save();
                                             console.log(`[WhatsApp Webhook] Partially submitted ${sentWamids.length}/${totalPhotos} queued photo(s) to ${fromPhone} for Job Card ${jcNo}`);
                                         } else {
-                                            queueItem.status = 'failed';
-                                            queueItem.error = failedItems.map(f => f.error).filter(Boolean).join('; ') || 'Failed to deliver vehicle photos after customer reply.';
-                                            queueItem.errorMessage = queueItem.error;
-                                            queueItem.failedAt = new Date();
-                                            await jc.save();
+                                            freshQueue.status = 'failed';
+                                            freshQueue.error = failedItems.map(f => f.error).filter(Boolean).join('; ') || 'Failed to deliver vehicle photos after customer reply.';
+                                            freshQueue.errorMessage = freshQueue.error;
+                                            freshQueue.failedAt = new Date();
+                                            await (freshJc || jc).save();
                                             console.warn(`[WhatsApp Webhook] Failed to auto-deliver any photos to ${fromPhone} for Job Card ${jcNo}`);
                                         }
                                     }
