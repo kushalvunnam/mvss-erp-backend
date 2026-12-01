@@ -28,7 +28,9 @@ import {
   Send,
   MessageCircle,
   CheckSquare,
-  Square
+  Square,
+  Eye,
+  ExternalLink
 } from 'lucide-react';
 import BodyShopStatusModal, { BODY_SHOP_STAGES } from '../components/BodyShopStatusModal';
 import SignaturePad from '../components/SignaturePad';
@@ -111,6 +113,39 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
   const [isCheckingSession, setIsCheckingSession] = useState(false);
   const [liveDeliveryStatus, setLiveDeliveryStatus] = useState('idle');
   const [isPollingStatus, setIsPollingStatus] = useState(false);
+  const [pdfPreviewUrl, setPdfPreviewUrl] = useState(null);
+  const [pdfPreviewFilename, setPdfPreviewFilename] = useState('');
+  const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
+  const [pdfActionError, setPdfActionError] = useState(null);
+
+  const revokePdfPreview = useCallback(() => {
+    setPdfPreviewUrl(prev => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setPdfActionError(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (pdfPreviewUrl) URL.revokeObjectURL(pdfPreviewUrl);
+    };
+  }, [pdfPreviewUrl]);
+
+  const formatVehiclePhotoPdfFilename = (jobCardNo) => {
+    const raw = String(jobCardNo || '').trim();
+    if (!raw) return 'MVSS_Vehicle_Photos.pdf';
+    const sanitized = raw
+      .replace(/[\\/\s:]+/g, '_')
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    if (!sanitized) return 'MVSS_Vehicle_Photos.pdf';
+    const prefix = sanitized.toUpperCase().startsWith('MVSS')
+      ? sanitized
+      : `MVSS_${sanitized.toUpperCase().startsWith('JC') ? sanitized : `JC_${sanitized}`}`;
+    return `${prefix}_Vehicle_Photos.pdf`;
+  };
 
   const togglePhotoSelection = (photoId) => {
     setSelectedPhotoIds(prev => {
@@ -313,11 +348,77 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
     const vehNo = jc.vehicleNumber || jc.vehicleId?.vehicleNumber || jc.vehicleDetails?.vehicleNumber || 'Vehicle';
 
     setWhatsAppRecipientPhone(customerPhone);
-    setWhatsAppCustomMessage(`Hello ${customerName}, please find the vehicle photos for Vehicle ${vehNo} (Job Card ${jcNo}) at MVSS Automobiles.`);
+    setWhatsAppCustomMessage(`Hello ${customerName}, please find ${idsToUse.size > 1 ? `all ${idsToUse.size} vehicle photos` : 'the vehicle photo'} in this PDF for Vehicle ${vehNo} (Job Card ${jcNo}) at MVSS Automobiles.`);
     setWhatsAppSendStatus(null);
     setLiveDeliveryStatus('idle');
+    revokePdfPreview();
+    setPdfPreviewFilename(formatVehiclePhotoPdfFilename(jcNo));
     setIsWhatsAppModalOpen(true);
     checkCustomerSession(customerPhone);
+  };
+
+  const fetchPhotosPdfBlob = async (disposition = 'inline') => {
+    const targetId = jc?._id || jcId || jc?.jobCardNo;
+    const res = await fetch(`${API_BASE_URL}/jobcards/whatsapp-photos-pdf`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({
+        jobCardId: targetId,
+        photoIds: Array.from(selectedPhotoIds),
+        disposition
+      })
+    });
+
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || errData.message || 'Failed to generate vehicle photos PDF.');
+    }
+
+    const headerFilename = res.headers.get('X-PDF-Filename') || formatVehiclePhotoPdfFilename(jc?.jobCardNo || jc?.jobCardNumber);
+    const blob = await res.blob();
+    const blobUrl = URL.createObjectURL(blob);
+    return { blob, blobUrl, filename: headerFilename };
+  };
+
+  const handlePreviewPhotosPdf = async () => {
+    if (selectedPhotoIds.size === 0 || isGeneratingPdf) return;
+    setIsGeneratingPdf(true);
+    setPdfActionError(null);
+    try {
+      const { blobUrl, filename } = await fetchPhotosPdfBlob('inline');
+      setPdfPreviewUrl(prev => {
+        if (prev) URL.revokeObjectURL(prev);
+        return blobUrl;
+      });
+      setPdfPreviewFilename(filename);
+    } catch (err) {
+      setPdfActionError(err.message || 'Failed to preview PDF.');
+    } finally {
+      setIsGeneratingPdf(false);
+    }
+  };
+
+  const handleDownloadPhotosPdf = async () => {
+    if (selectedPhotoIds.size === 0 || isGeneratingPdf) return;
+    setIsGeneratingPdf(true);
+    setPdfActionError(null);
+    try {
+      const { blobUrl, filename } = await fetchPhotosPdfBlob('attachment');
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    } catch (err) {
+      setPdfActionError(err.message || 'Failed to download PDF.');
+    } finally {
+      setIsGeneratingPdf(false);
+    }
   };
 
   const handleSendWhatsAppPhotos = async () => {
@@ -330,12 +431,14 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
       return;
     }
 
-    const sendAction = 'send_direct';
+    const sendAction = sessionInfo?.active === true ? 'send_pdf' : 'send_template_and_queue';
     setIsSendingWhatsApp(true);
     setWhatsAppSendStatus({
       success: true,
       status: 'photos_submitted',
-      message: 'Photos submitting to Meta WhatsApp Cloud API...'
+      message: sendAction === 'send_pdf'
+        ? 'Generating 1 combined PDF & sending to WhatsApp...'
+        : 'Generating 1 combined PDF, sending utility template & queueing PDF...'
     });
     setLiveDeliveryStatus('sending');
 
@@ -352,17 +455,24 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
           photoIds: Array.from(selectedPhotoIds),
           phone: whatsAppRecipientPhone.trim(),
           customMessage: whatsAppCustomMessage.trim(),
-          action: sendAction
+          action: sendAction,
+          deliveryMode: 'pdf'
         })
       });
 
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
-        setLiveDeliveryStatus('accepted');
+        const resultStatus = data.status || 'accepted';
+        setLiveDeliveryStatus(resultStatus);
         setWhatsAppSendStatus({
           success: true,
-          status: 'accepted',
-          message: 'Photos submitted to Meta. Awaiting Meta delivery confirmation webhook...'
+          status: resultStatus,
+          duplicatePrevented: Boolean(data.duplicatePrevented),
+          message: data.message || (
+            resultStatus === 'pending_session'
+              ? 'Utility template sent. PDF is queued and will auto-send once customer replies.'
+              : 'Vehicle photos PDF submitted to Meta. Awaiting Meta delivery confirmation webhook...'
+          )
         });
         pollPhotoDeliveryStatus(1);
 
@@ -370,16 +480,18 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
           setJc(prev => ({ ...prev, whatsappHistory: data.whatsappHistory }));
         }
         setSelectedPhotoIds(new Set());
+        revokePdfPreview();
       } else {
-        const errMessage = data.error || data.message || 'Failed to dispatch photos on WhatsApp.';
+        const errMessage = data.error || data.message || 'Failed to dispatch vehicle photos PDF on WhatsApp.';
         if (data.whatsappHistory) {
           setJc(prev => ({ ...prev, whatsappHistory: data.whatsappHistory }));
         }
 
-        setLiveDeliveryStatus('failed');
+        const errStatus = data.status === 'pending_session' ? 'pending_session' : 'failed';
+        setLiveDeliveryStatus(errStatus);
         setWhatsAppSendStatus({
           success: false,
-          status: 'failed',
+          status: errStatus,
           queuePreserved: Boolean(data.queuePreserved),
           sessionExpired: Boolean(res.status === 409 || data.sessionExpired),
           message: errMessage,
@@ -2575,6 +2687,11 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
 
                       {/* Photo Counts Summary */}
                       <div className="flex flex-wrap items-center gap-2 text-[10px] font-bold">
+                        {hist.deliveryMode === 'pdf' && (
+                          <span className="px-2 py-0.5 rounded bg-indigo-100/80 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200 font-mono">
+                            PDF: {hist.pdfFilename || 'Vehicle_Photos.pdf'} ({totalCount} {totalCount === 1 ? 'page' : 'pages'} in 1 msg)
+                          </span>
+                        )}
                         <span className="px-2 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
                           Selected: {totalCount}
                         </span>
@@ -4113,8 +4230,8 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
 
       {/* WhatsApp Send Photos Confirmation Modal */}
       {isWhatsAppModalOpen && (
-        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 z-[99999] animate-fade-in">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl max-w-lg w-full p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto">
+        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 z-[99999] animate-fade-in">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl max-w-xl w-full p-4 sm:p-6 shadow-2xl space-y-4 max-h-[92vh] overflow-y-auto">
             {/* Header */}
             <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-4">
               <div className="flex items-center gap-2.5">
@@ -4123,17 +4240,20 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                 </div>
                 <div>
                   <h3 className="text-base font-black text-slate-900 dark:text-white uppercase tracking-wider">
-                    Send Photos On WhatsApp
+                    Send Vehicle Photos PDF
                   </h3>
                   <p className="text-[11px] text-slate-400">
-                    Confirm details before dispatching vehicle media to customer
+                    All {selectedPhotoIds.size} selected photo(s) delivered together in 1 WhatsApp PDF
                   </p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => {
-                  if (!isSendingWhatsApp) setIsWhatsAppModalOpen(false);
+                  if (!isSendingWhatsApp) {
+                    revokePdfPreview();
+                    setIsWhatsAppModalOpen(false);
+                  }
                 }}
                 disabled={isSendingWhatsApp}
                 className="p-1.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-600 transition-colors"
@@ -4163,19 +4283,21 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                 </span>
               </div>
               <div>
-                <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">Selected Photos</span>
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400 block">PDF Bundle</span>
                 <span className="font-black text-emerald-600 dark:text-emerald-400">
-                  {selectedPhotoIds.size} photo(s)
+                  {selectedPhotoIds.size} photo(s) → 1 PDF
                 </span>
               </div>
             </div>
 
-            {/* Selected Photos Thumbnails Preview */}
-            <div>
-              <label className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block mb-2">
-                Selected Photos to Send ({selectedPhotoIds.size})
-              </label>
-              <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5 max-h-40 overflow-y-auto p-1">
+            {/* Selected Photos Thumbnails & Pre-Send PDF Preview/Download Card */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Selected Photos Included in PDF ({selectedPhotoIds.size})
+                </label>
+              </div>
+              <div className="grid grid-cols-3 sm:grid-cols-4 gap-2.5 max-h-36 overflow-y-auto p-1">
                 {jc.photos
                   ?.filter(p => selectedPhotoIds.has(p._id || p.publicId || p.url))
                   .map((photo, pIdx) => {
@@ -4184,12 +4306,92 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                       <div key={pIdx} className="relative aspect-video rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800 shadow-2xs">
                         <img src={src} alt="Selected" className="w-full h-full object-cover" />
                         <span className="absolute bottom-1 left-1 right-1 px-1 py-0.5 rounded bg-black/60 text-white text-[8px] font-extrabold truncate uppercase text-center backdrop-blur-2xs">
-                          {photo.photoType || 'Photo'}
+                          #{pIdx + 1} {photo.photoType || 'Photo'}
                         </span>
                       </div>
                     );
                   })}
               </div>
+
+              {/* PDF Attachment Package + Preview/Download Actions */}
+              {selectedPhotoIds.size > 0 && (
+                <div className="p-3 rounded-2xl border border-indigo-200 dark:border-indigo-900/50 bg-indigo-50/70 dark:bg-indigo-950/20 space-y-2.5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                        <FileText className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-black text-slate-900 dark:text-white font-mono truncate">
+                          {pdfPreviewFilename || formatVehiclePhotoPdfFilename(jc.jobCardNo || jc.jobCardNumber)}
+                        </div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                          {selectedPhotoIds.size} {selectedPhotoIds.size === 1 ? 'page' : 'pages'} • Auto portrait/landscape • No cropping
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handlePreviewPhotosPdf}
+                        disabled={isGeneratingPdf || isSendingWhatsApp}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-900 text-indigo-700 dark:text-indigo-300 text-[11px] font-extrabold hover:bg-indigo-50 dark:hover:bg-slate-800 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {isGeneratingPdf ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Eye className="w-3.5 h-3.5" />}
+                        <span>Preview PDF</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadPhotosPdf}
+                        disabled={isGeneratingPdf || isSendingWhatsApp}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-extrabold transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download PDF</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {pdfActionError && (
+                    <div className="text-[11px] text-rose-600 dark:text-rose-400 font-semibold">
+                      {pdfActionError}
+                    </div>
+                  )}
+
+                  {pdfPreviewUrl && (
+                    <div className="rounded-xl overflow-hidden border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950">
+                      <div className="flex items-center justify-between px-3 py-2 bg-slate-100 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-[11px]">
+                        <span className="font-bold text-slate-700 dark:text-slate-200 truncate">
+                          PDF Preview ({selectedPhotoIds.size} {selectedPhotoIds.size === 1 ? 'page' : 'pages'})
+                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <a
+                            href={pdfPreviewUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 font-bold hover:bg-slate-50"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>Open Fullscreen</span>
+                          </a>
+                          <button
+                            type="button"
+                            onClick={revokePdfPreview}
+                            className="px-2 py-1 rounded text-slate-500 hover:text-slate-800 dark:hover:text-white font-bold cursor-pointer"
+                          >
+                            Close
+                          </button>
+                        </div>
+                      </div>
+                      <iframe
+                        src={pdfPreviewUrl}
+                        title="Vehicle Photos PDF Preview"
+                        className="w-full h-64 sm:h-80 bg-slate-50"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Recipient WhatsApp Phone */}
@@ -4198,6 +4400,15 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                 <label className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                   Customer WhatsApp / Mobile Number *
                 </label>
+                {sessionInfo && (
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                    sessionInfo.active
+                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+                      : 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+                  }`}>
+                    {sessionInfo.active ? '24h Session Active' : '24h Session Expired'}
+                  </span>
+                )}
               </div>
               <input
                 type="text"
@@ -4215,7 +4426,7 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
               </p>
             </div>
 
-            {/* Meta Template & Sender Connection Alerts (only when blocked or disconnected) */}
+            {/* Meta Template, Session Window & Sender Connection Alerts */}
             {templateStatusInfo && (
               <div className="space-y-2">
                 {templateStatusInfo.phoneConnection?.checked && templateStatusInfo.phoneConnection.connected === false && (
@@ -4232,36 +4443,46 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                   </div>
                 )}
 
-                {sessionInfo && !sessionInfo.active && (() => {
-                  const directTmpl = templateStatusInfo.directPhotoTemplate || templateStatusInfo;
-                  if (directTmpl.approved) return null;
-                  return (
+                {sessionInfo && !sessionInfo.active && (
+                  templateStatusInfo.approved ? (
+                    <div className="p-3 rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+                      <div className="font-extrabold flex items-center justify-between gap-2">
+                        <span>24h Customer Session Expired — Queue PDF with Utility Template</span>
+                        <span className="px-2 py-0.5 rounded bg-emerald-200 dark:bg-emerald-900 text-emerald-900 dark:text-emerald-100 text-[10px] font-black uppercase">
+                          {templateStatusInfo.status || 'APPROVED'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] opacity-90">
+                        Will send approved template <code className="font-mono font-bold">{templateStatusInfo.templateName || 'mvss_vehicle_photos_available'}</code> first and queue the {selectedPhotoIds.size}-page PDF. As soon as the customer replies, the single PDF will be sent automatically.
+                      </p>
+                    </div>
+                  ) : (
                     <div className="p-3 rounded-2xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 text-xs text-rose-800 dark:text-rose-200 flex items-center justify-between">
                       <div className="flex items-center gap-2">
                         <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse"></span>
                         <div>
                           <div className="font-extrabold flex items-center gap-1.5">
-                            <span>Direct Photo Template:</span>
-                            <code className="font-mono text-[11px] font-black">{directTmpl.templateName || 'mvss_vehicle_photo_direct'}</code>
+                            <span>Utility Template:</span>
+                            <code className="font-mono text-[11px] font-black">{templateStatusInfo.templateName || 'mvss_vehicle_photos_available'}</code>
                           </div>
                           <p className="text-[10px] opacity-80 mt-0.5">
-                            {directTmpl.reason}
+                            {templateStatusInfo.reason}
                           </p>
                         </div>
                       </div>
                       <span className="px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider shrink-0 bg-rose-200 dark:bg-rose-900 text-rose-900 dark:text-rose-100">
-                        {directTmpl.status || 'NOT APPROVED'}
+                        {templateStatusInfo.status || 'NOT APPROVED'}
                       </span>
                     </div>
-                  );
-                })()}
+                  )
+                )}
               </div>
             )}
 
             {/* Configurable Message */}
             <div>
               <label className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400 block mb-1">
-                Accompanying Message / Caption
+                Accompanying PDF Caption (includes Customer, Vehicle & Job Card)
               </label>
               <textarea
                 rows="2"
@@ -4289,7 +4510,9 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                 </div>
                 {isPollingStatus && (
                   <p className="text-[10px] text-sky-600 dark:text-sky-400 mt-1 font-normal">
-                    Listening for Meta webhook delivery receipt...
+                    {liveDeliveryStatus === 'pending_session'
+                      ? 'Waiting for customer reply and automatic PDF delivery confirmation...'
+                      : 'Listening for Meta webhook delivery receipt...'}
                   </p>
                 )}
               </div>
@@ -4299,7 +4522,10 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
             <div className="flex flex-col sm:flex-row justify-end gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
               <button
                 type="button"
-                onClick={() => setIsWhatsAppModalOpen(false)}
+                onClick={() => {
+                  revokePdfPreview();
+                  setIsWhatsAppModalOpen(false);
+                }}
                 disabled={isSendingWhatsApp}
                 className="px-4 py-2.5 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 rounded-xl text-xs font-bold hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
               >
@@ -4315,19 +4541,23 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                   selectedPhotoIds.size === 0 ||
                   liveDeliveryStatus === 'delivered' ||
                   liveDeliveryStatus === 'read' ||
-                  (!sessionInfo?.active && templateStatusInfo?.directPhotoTemplate && !templateStatusInfo.directPhotoTemplate.approved)
+                  (sessionInfo && !sessionInfo.active && templateStatusInfo && !templateStatusInfo.approved)
                 }
                 className="flex items-center justify-center gap-2 px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 dark:disabled:bg-slate-800 text-white disabled:text-slate-500 rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md hover:shadow-lg disabled:shadow-none cursor-pointer disabled:cursor-not-allowed"
               >
                 {isSendingWhatsApp ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Sending to WhatsApp...</span>
+                    <span>{sessionInfo?.active === false ? 'Queueing PDF...' : 'Sending PDF...'}</span>
                   </>
                 ) : (
                   <>
                     <Send className="w-4 h-4" />
-                    <span>Send {selectedPhotoIds.size} Photo(s)</span>
+                    <span>
+                      {sessionInfo?.active === false
+                        ? `Send Template & Queue PDF (${selectedPhotoIds.size})`
+                        : `Send 1 PDF (${selectedPhotoIds.size} ${selectedPhotoIds.size === 1 ? 'Photo' : 'Photos'})`}
+                    </span>
                   </>
                 )}
               </button>

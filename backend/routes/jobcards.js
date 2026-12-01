@@ -8,6 +8,9 @@ const Vehicle = require('../models/Vehicle');
 const { auth, restrictTo } = require('../middleware/auth');
 const { logAction } = require('../utils/logger');
 const { generateJobCardPDF, generateGatePassPDF } = require('../utils/pdfGenerator');
+const { generateVehiclePhotosPdf, buildVehiclePhotoPdfFilename } = require('../utils/vehiclePhotoPdf');
+const { resolveJobCardPhotoMedia, streamToBuffer } = require('../utils/photoMedia');
+const crypto = require('crypto');
 const { getNextSequence } = require('../utils/documentNumbering');
 const { resolveAuthoritativeDeliveryDate } = require('../services/paymentResolutionService');
 const router = express.Router();
@@ -844,8 +847,147 @@ async function handleWhatsappPhotosStatus(req, res) {
   }
 }
 
-// 3. Send selected Job Card photos to customer via WhatsApp Cloud API
+// Helper: Resolve and validate selected photo IDs belong strictly to the given Job Card
+function resolveSelectedJobCardPhotos(jobCard, photoIds) {
+  const allPhotos = Array.isArray(jobCard?.photos) ? jobCard.photos : [];
+  if (Array.isArray(photoIds)) {
+    const uniqueRequestedIds = [...new Set(photoIds.map(id => String(id).trim()).filter(Boolean))];
+    if (uniqueRequestedIds.length === 0) {
+      return { error: 'Please select at least one photo to share on WhatsApp.', selectedPhotos: [] };
+    }
+    const matchedMap = new Map();
+    const missingIds = [];
+    for (const reqPhotoId of uniqueRequestedIds) {
+      const foundPhoto = allPhotos.find(p => {
+        const candidates = [p._id && String(p._id), p.publicId && String(p.publicId), p.url && String(p.url)].filter(Boolean);
+        return candidates.includes(reqPhotoId);
+      });
+      if (foundPhoto) {
+        const key = String(foundPhoto._id || foundPhoto.publicId || foundPhoto.url);
+        if (!matchedMap.has(key)) matchedMap.set(key, foundPhoto);
+      } else {
+        missingIds.push(reqPhotoId);
+      }
+    }
+    const selectedPhotos = Array.from(matchedMap.values());
+    if (selectedPhotos.length === 0) {
+      return { error: `None of the selected photos belong to Job Card ${jobCard?.jobCardNo || ''}.`, selectedPhotos: [] };
+    }
+    if (missingIds.length > 0) {
+      return { error: `One or more selected photos (${missingIds.join(', ')}) do not belong to Job Card ${jobCard?.jobCardNo || ''}.`, selectedPhotos: [] };
+    }
+    return { error: null, selectedPhotos };
+  }
+
+  const eligiblePhotos = allPhotos.filter(p => p && p.url && !String(p.url).toLowerCase().endsWith('.pdf') && p.photoType !== 'Document');
+  if (eligiblePhotos.length === 0) {
+    return { error: 'No photos selected to send.', selectedPhotos: [] };
+  }
+  return { error: null, selectedPhotos: eligiblePhotos };
+}
+
+function buildPhotoSelectionSignature(jobCardId, recipientPhone, selectedPhotos) {
+  const sortedIds = selectedPhotos
+    .map(p => String(p._id || p.publicId || p.url || ''))
+    .filter(Boolean)
+    .sort();
+  return crypto
+    .createHash('sha256')
+    .update(`${String(jobCardId || '')}|${String(recipientPhone || '')}|${sortedIds.join(',')}`)
+    .digest('hex')
+    .slice(0, 24);
+}
+
+function buildVehiclePhotoCaption({ customMessage, customerName, vehicleNumber, jobCardNumber, photoCount }) {
+  const trimmedCustom = String(customMessage || '').trim();
+  if (!trimmedCustom) {
+    return `Hello ${customerName}, please find ${photoCount > 1 ? `all ${photoCount} vehicle photos` : 'the vehicle photo'} in this PDF for Vehicle ${vehicleNumber} (Job Card ${jobCardNumber}) at MVSS Automobiles.`;
+  }
+  const missingParts = [];
+  const lower = trimmedCustom.toLowerCase();
+  if (customerName && customerName !== 'Valued Customer' && !lower.includes(customerName.toLowerCase())) {
+    missingParts.push(`Customer: ${customerName}`);
+  }
+  if (vehicleNumber && !lower.includes(vehicleNumber.toLowerCase())) {
+    missingParts.push(`Vehicle: ${vehicleNumber}`);
+  }
+  if (jobCardNumber && !lower.includes(jobCardNumber.toLowerCase())) {
+    missingParts.push(`Job Card: ${jobCardNumber}`);
+  }
+  return missingParts.length > 0 ? `${trimmedCustom} (${missingParts.join(' | ')})` : trimmedCustom;
+}
+
+async function tryStorePdfInGridFs(buffer, filename) {
+  try {
+    if (mongoose.connection && mongoose.connection.readyState === 1 && mongoose.connection.db) {
+      const fileId = await uploadPhotoFile(buffer, filename, 'application/pdf');
+      return fileId ? String(fileId) : null;
+    }
+  } catch (err) {
+    console.warn('[WhatsApp Photo PDF] GridFS cache save skipped:', err.message);
+  }
+  return null;
+}
+
+// 2b. Generate single combined PDF of selected photos for preview or download before sending
+async function handleWhatsappPhotosPdf(req, res) {
+  try {
+    const rawId = req.body.jobCardId || req.body.id || req.params.id || req.query.jobCardId;
+    if (!rawId) {
+      return res.status(400).json({ error: 'Job Card identifier is required.' });
+    }
+
+    const jobCard = await findJobCardByIdentifier(rawId, true);
+    if (!jobCard) {
+      return res.status(404).json({ error: 'Job Card not found.' });
+    }
+
+    const rawPhotoIds = req.body.photoIds !== undefined ? req.body.photoIds : req.query.photoIds;
+    const parsedPhotoIds = typeof rawPhotoIds === 'string'
+      ? rawPhotoIds.split(',').map(s => s.trim()).filter(Boolean)
+      : rawPhotoIds;
+
+    const { error: selectionError, selectedPhotos } = resolveSelectedJobCardPhotos(jobCard, parsedPhotoIds);
+    if (selectionError) {
+      return res.status(400).json({ error: selectionError });
+    }
+
+    const customerRecord = jobCard.customerId || {};
+    const vehicleRecord = jobCard.vehicleId || {};
+    const customerName = customerRecord.name || jobCard.customerDetails?.name || 'Valued Customer';
+    const jobCardNumber = jobCard.jobCardNo || 'Job Card';
+    const vehicleNumber = vehicleRecord.vehicleNumber || jobCard.vehicleDetails?.vehicleNumber || 'Vehicle';
+    const serverBase = process.env.PUBLIC_API_URL || process.env.API_BASE_URL || 'https://mvss-erp-backend.onrender.com';
+
+    const pdfResult = await generateVehiclePhotosPdf({
+      jobCardNo: jobCardNumber,
+      vehicleNumber,
+      customerName,
+      photos: selectedPhotos,
+      serverBase,
+      mongoose,
+      downloadPhotoStream,
+      photoExists
+    });
+
+    const disposition = (req.body.disposition || req.query.disposition) === 'attachment' ? 'attachment' : 'inline';
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `${disposition}; filename="${pdfResult.filename}"`);
+    res.setHeader('X-PDF-Filename', pdfResult.filename);
+    res.setHeader('X-PDF-Page-Count', String(pdfResult.pageCount));
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, X-PDF-Filename, X-PDF-Page-Count');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).send(pdfResult.buffer);
+  } catch (error) {
+    console.error('[WhatsApp Photo PDF Preview Error]:', error);
+    return res.status(500).json({ error: 'Failed to generate vehicle photos PDF: ' + error.message });
+  }
+}
+
+// 3. Send selected Job Card photos to customer via WhatsApp Cloud API (single PDF document)
 async function handleSendWhatsappPhotos(req, res) {
+  let pendingHistoryIdx = -1;
+  let pendingJobCardDoc = null;
   try {
     const rawId = req.body.jobCardId || req.body.id || req.params.id;
     if (!rawId) {
@@ -865,7 +1007,7 @@ async function handleSendWhatsappPhotos(req, res) {
     const vehicleNumber = vehicleRecord.vehicleNumber || jobCard.vehicleDetails?.vehicleNumber || 'Vehicle';
 
     // 1. Validate customer contact eligibility
-    const { validateCustomerContact, sendImageMessage, sendTemplateMessage, uploadMediaToMeta, getCustomerSessionStatus, getPhotoTemplateStatus } = require('../services/whatsappService');
+    const { validateCustomerContact, sendImageMessage, sendDocumentMessage, sendTemplateMessage, uploadMediaToMeta, getCustomerSessionStatus, getPhotoTemplateStatus } = require('../services/whatsappService');
     const contactCheck = validateCustomerContact(customerRecord, recipientPhone);
     if (!contactCheck.valid) {
       return res.status(400).json({
@@ -873,56 +1015,30 @@ async function handleSendWhatsappPhotos(req, res) {
       });
     }
 
-    // 2. Identify selected photos and verify every photo belongs to this Job Card
+    // 2. Identify selected photos and verify every photo belongs to this Job Card (originals are never modified)
     const { photoIds, customMessage, action } = req.body;
-    const { resolveJobCardPhotoMedia } = require('../utils/photoMedia');
-    let selectedPhotos = [];
-    if (Array.isArray(photoIds)) {
-      const uniqueRequestedIds = [...new Set(photoIds.map(id => String(id).trim()).filter(Boolean))];
-      if (uniqueRequestedIds.length === 0) {
-        return res.status(400).json({ error: 'Please select at least one photo to share on WhatsApp.' });
-      }
-      const matchedMap = new Map();
-      const missingIds = [];
-      for (const reqPhotoId of uniqueRequestedIds) {
-        const foundPhoto = (jobCard.photos || []).find(p => {
-          const candidates = [p._id && String(p._id), p.publicId && String(p.publicId), p.url && String(p.url)].filter(Boolean);
-          return candidates.includes(reqPhotoId);
-        });
-        if (foundPhoto) {
-          const key = String(foundPhoto._id || foundPhoto.publicId || foundPhoto.url);
-          if (!matchedMap.has(key)) matchedMap.set(key, foundPhoto);
-        } else {
-          missingIds.push(reqPhotoId);
-        }
-      }
-      selectedPhotos = Array.from(matchedMap.values());
-      if (selectedPhotos.length === 0) {
-        return res.status(400).json({ error: `None of the selected photos belong to Job Card ${jobCardNumber}.` });
-      }
-      if (missingIds.length > 0) {
-        return res.status(400).json({ error: `One or more selected photos (${missingIds.join(', ')}) do not belong to Job Card ${jobCardNumber}.` });
-      }
-    } else if (jobCard.photos && jobCard.photos.length > 0) {
-      selectedPhotos = jobCard.photos;
+    const { error: selectionError, selectedPhotos } = resolveSelectedJobCardPhotos(jobCard, photoIds);
+    if (selectionError) {
+      return res.status(400).json({ error: selectionError });
     }
 
-    if (selectedPhotos.length === 0) {
-      return res.status(400).json({ error: 'No photos selected to send.' });
-    }
-
-    const trimmedCustom = String(customMessage || '').trim();
-    const defaultCaption = trimmedCustom
-      ? (trimmedCustom.includes(vehicleNumber) && trimmedCustom.includes(jobCardNumber)
-          ? trimmedCustom
-          : `${trimmedCustom} (Vehicle: ${vehicleNumber} | Job Card: ${jobCardNumber})`)
-      : `Hello ${customerName}, please find the vehicle photos for Vehicle ${vehicleNumber} (Job Card ${jobCardNumber}) at MVSS Automobiles.`;
+    const defaultCaption = buildVehiclePhotoCaption({
+      customMessage,
+      customerName,
+      vehicleNumber,
+      jobCardNumber,
+      photoCount: selectedPhotos.length
+    });
     const serverBase = process.env.PUBLIC_API_URL || process.env.API_BASE_URL || 'https://mvss-erp-backend.onrender.com';
+    const pdfSignature = buildPhotoSelectionSignature(jobCard._id, contactCheck.phone, selectedPhotos);
 
     // 3. Verify customer 24-hour service window
     const sessionStatus = await getCustomerSessionStatus(contactCheck.phone);
     const isQueueRequested = action === 'send_template_and_queue';
     const isDirectTemplateRequested = action === 'send_direct';
+    const deliveryMode = (req.body.deliveryMode === 'images' || action === 'send_images')
+      ? 'images'
+      : (isDirectTemplateRequested ? 'image_template' : 'pdf');
 
     if (!sessionStatus.active && !isQueueRequested && !isDirectTemplateRequested) {
       console.warn(`[WhatsApp Photo Send] 24-hour session expired for ${contactCheck.masked}. Blocking free-form media message.`);
@@ -930,12 +1046,12 @@ async function handleSendWhatsappPhotos(req, res) {
         success: false,
         sessionExpired: true,
         sessionActive: false,
-        error: 'Customer WhatsApp session has expired. Please use an approved WhatsApp template to contact the customer.',
+        error: 'Customer WhatsApp session has expired. Please use the approved mvss_vehicle_photos_available template to re-engage the customer and queue the PDF.',
         sessionDetails: sessionStatus
       });
     }
 
-    // 3b. Direct IMAGE-header utility template dispatch when 24h session is expired (NO customer reply required)
+    // 3b. Optional direct IMAGE-header utility template dispatch when explicitly requested
     let useDirectImageTemplate = false;
     let directTemplateStatus = null;
     if (!sessionStatus.active && isDirectTemplateRequested) {
@@ -953,7 +1069,7 @@ async function handleSendWhatsappPhotos(req, res) {
       useDirectImageTemplate = true;
     }
 
-    // 4. Handle expired session with dedicated approved utility template & durable queueing
+    // 4. Handle expired session with dedicated approved utility template & durable PDF queueing
     if (!sessionStatus.active && isQueueRequested) {
       const tmplStatus = getPhotoTemplateStatus();
       if (!tmplStatus.approved) {
@@ -968,16 +1084,60 @@ async function handleSendWhatsappPhotos(req, res) {
       }
 
       const photoTemplateName = tmplStatus.templateName;
-      console.log(`[WhatsApp Photo Send] 24-hour window closed. Persisting queue & dispatching approved utility template '${photoTemplateName}' to re-engage ${contactCheck.masked}.`);
+      console.log(`[WhatsApp Photo Send] 24-hour window closed. Generating PDF, persisting queue & checking template '${photoTemplateName}' for ${contactCheck.masked}.`);
 
       if (!jobCard.whatsappHistory) jobCard.whatsappHistory = [];
 
-      // Prevent duplicate pending queue entries for the same Job Card & recipient
+      // Prevent duplicate pending/in-flight queue entries for the same Job Card & recipient
       const existingQueueIdx = jobCard.whatsappHistory.findIndex(h =>
         h.stage === 'VEHICLE_PHOTOS' &&
-        h.status === 'pending_session' &&
+        ['pending_session', 'sending'].includes(h.status) &&
         h.recipientPhone === contactCheck.phone
       );
+
+      if (existingQueueIdx !== -1) {
+        const existingEntry = jobCard.whatsappHistory[existingQueueIdx];
+        if (
+          existingEntry.pdfSignature === pdfSignature &&
+          existingEntry.templateMessageId &&
+          existingEntry.templateStatus !== 'failed'
+        ) {
+          console.log(`[WhatsApp Photo Send] Duplicate queued PDF prevented for Job Card ${jobCardNumber} (${contactCheck.masked}).`);
+          return res.status(200).json({
+            success: true,
+            duplicatePrevented: true,
+            status: existingEntry.status,
+            deliveryMode: existingEntry.deliveryMode || 'pdf',
+            pdfFilename: existingEntry.pdfFilename || buildVehiclePhotoPdfFilename(jobCardNumber),
+            pdfPageCount: existingEntry.pdfPageCount || selectedPhotos.length,
+            templateStatus: existingEntry.templateStatus || 'accepted',
+            sessionActive: false,
+            templateMessageId: existingEntry.templateMessageId,
+            message: 'Vehicle photos PDF is already queued and waiting for customer reply. Duplicate queue prevented.',
+            whatsappHistory: jobCard.whatsappHistory
+          });
+        }
+      }
+
+      // Generate the combined PDF now when queuing PDF delivery
+      let queuedPdfFilename = buildVehiclePhotoPdfFilename(jobCardNumber);
+      let queuedPdfFileId = null;
+      let queuedPdfPageCount = selectedPhotos.length;
+      if (deliveryMode === 'pdf') {
+        const pdfResult = await generateVehiclePhotosPdf({
+          jobCardNo: jobCardNumber,
+          vehicleNumber,
+          customerName,
+          photos: selectedPhotos,
+          serverBase,
+          mongoose,
+          downloadPhotoStream,
+          photoExists
+        });
+        queuedPdfFilename = pdfResult.filename;
+        queuedPdfPageCount = pdfResult.pageCount;
+        queuedPdfFileId = await tryStorePdfInGridFs(pdfResult.buffer, pdfResult.filename);
+      }
 
       let shouldDispatchTemplate = true;
       let preservedTemplateMessageId = null;
@@ -987,7 +1147,7 @@ async function handleSendWhatsappPhotos(req, res) {
         if (Date.now() - lastSent < 5 * 60 * 1000 && existingEntry.templateMessageId && existingEntry.templateStatus !== 'failed') {
           shouldDispatchTemplate = false;
           preservedTemplateMessageId = existingEntry.templateMessageId;
-          console.log(`[WhatsApp Photo Send] Pending queue exists and template was dispatched recently (${Math.round((Date.now() - lastSent) / 1000)}s ago). Updating queued photos without duplicate template dispatch.`);
+          console.log(`[WhatsApp Photo Send] Pending queue exists and template was dispatched recently (${Math.round((Date.now() - lastSent) / 1000)}s ago). Updating queued PDF without duplicate template dispatch.`);
         }
       }
 
@@ -998,7 +1158,9 @@ async function handleSendWhatsappPhotos(req, res) {
         photoType: p.photoType || 'Vehicle',
         status: 'waiting_customer_reply',
         messageId: null,
-        caption: selectedPhotos.length > 1 ? `${defaultCaption} [${idx + 1}/${selectedPhotos.length}]` : defaultCaption,
+        caption: deliveryMode === 'pdf'
+          ? defaultCaption
+          : (selectedPhotos.length > 1 ? `${defaultCaption} [${idx + 1}/${selectedPhotos.length}]` : defaultCaption),
         sentAt: null,
         deliveredAt: null,
         readAt: null,
@@ -1011,6 +1173,11 @@ async function handleSendWhatsappPhotos(req, res) {
         messageId: preservedTemplateMessageId || `queued_${Date.now()}`,
         messageIds: preservedTemplateMessageId ? [preservedTemplateMessageId] : [],
         stage: 'VEHICLE_PHOTOS',
+        deliveryMode: deliveryMode === 'images' ? 'images' : 'pdf',
+        pdfFilename: queuedPdfFilename,
+        pdfFileId: queuedPdfFileId,
+        pdfPageCount: queuedPdfPageCount,
+        pdfSignature,
         jobCardNo: jobCardNumber,
         vehicleNumber,
         templateName: photoTemplateName,
@@ -1049,7 +1216,7 @@ async function handleSendWhatsappPhotos(req, res) {
         targetQueueIdx = jobCard.whatsappHistory.length - 1;
       }
 
-      // Persist durable queue BEFORE calling Meta Graph API so queued photos are never lost on template failure or restart
+      // Persist durable queue BEFORE calling Meta Graph API so queued PDF is never lost on template failure or restart
       await jobCard.save();
 
       let templateResult = preservedTemplateMessageId ? { messageId: preservedTemplateMessageId } : null;
@@ -1072,7 +1239,7 @@ async function handleSendWhatsappPhotos(req, res) {
             recipientName: customerName,
             relatedEntity: jobCard._id,
             onModel: 'JobCard',
-            idempotencyKey: `photo_reengage_${jobCard._id}_${Date.now()}`
+            idempotencyKey: `photo_reengage_${jobCard._id}_${pdfSignature}_${Math.floor(Date.now() / 300000)}`
           });
 
           const savedQueue = jobCard.whatsappHistory[targetQueueIdx];
@@ -1106,8 +1273,10 @@ async function handleSendWhatsappPhotos(req, res) {
             success: false,
             queuePreserved: true,
             status: 'pending_session',
+            deliveryMode: queueEntryData.deliveryMode,
+            pdfFilename: queuedPdfFilename,
             templateStatus: 'failed',
-            error: `WhatsApp photo utility template '${photoTemplateName}' failed: ${tmplErr.message}. Selected photos remain safely queued.`,
+            error: `WhatsApp photo utility template '${photoTemplateName}' failed: ${tmplErr.message}. Generated PDF remains safely queued.`,
             metaError: tmplErr.metaError || null,
             templateRequired: photoTemplateName,
             whatsappHistory: jobCard.whatsappHistory,
@@ -1119,22 +1288,195 @@ async function handleSendWhatsappPhotos(req, res) {
       await logAction(
         req.user,
         'JOBCARD_WHATSAPP_PHOTOS_QUEUED',
-        `Dispatched approved template & queued ${selectedPhotos.length} vehicle photo(s) on WhatsApp for Job Card ${jobCardNumber} (${vehicleNumber}) to ${contactCheck.masked}`,
+        `Dispatched approved template & queued ${selectedPhotos.length}-page PDF (${queuedPdfFilename}) on WhatsApp for Job Card ${jobCardNumber} (${vehicleNumber}) to ${contactCheck.masked}`,
         req
       );
 
       return res.status(200).json({
         success: true,
         status: 'pending_session',
+        deliveryMode: queueEntryData.deliveryMode,
+        pdfFilename: queuedPdfFilename,
+        pdfPageCount: queuedPdfPageCount,
         templateStatus: 'accepted',
-        message: 'Customer WhatsApp session has expired. Approved template accepted by Meta. Photos are queued and will be delivered once customer replies.',
+        message: 'Customer WhatsApp session has expired. Approved template accepted by Meta. Vehicle photos PDF is queued and will be sent automatically once customer replies.',
         sessionActive: false,
         templateMessageId: templateResult?.messageId,
         whatsappHistory: jobCard.whatsappHistory
       });
     }
 
-    // 5. Active session: dispatch photos using WhatsApp Cloud API
+    // 5. Active session (single combined PDF document by default)
+    if (deliveryMode === 'pdf' && !useDirectImageTemplate) {
+      if (!jobCard.whatsappHistory) jobCard.whatsappHistory = [];
+
+      // Prevent duplicate PDF messages (in-flight or sent within 2 minutes with identical photo selection)
+      const duplicateEntry = jobCard.whatsappHistory.find(h => {
+        if (h.stage !== 'VEHICLE_PHOTOS' || h.deliveryMode !== 'pdf') return false;
+        if (h.recipientPhone !== contactCheck.phone || h.pdfSignature !== pdfSignature) return false;
+        if (!['sending', 'accepted', 'sent', 'delivered', 'read'].includes(h.status)) return false;
+        if (h.status === 'sending') return true;
+        const ts = h.sentAt || h.lastAttemptAt;
+        return ts ? (Date.now() - new Date(ts).getTime() < 2 * 60 * 1000) : false;
+      });
+
+      if (duplicateEntry && req.body.forceResend !== true) {
+        console.log(`[WhatsApp Photo PDF] Duplicate PDF send prevented for Job Card ${jobCardNumber} (${contactCheck.masked}). Existing messageId=${duplicateEntry.messageId}`);
+        return res.status(200).json({
+          success: true,
+          duplicatePrevented: true,
+          status: duplicateEntry.status,
+          deliveryMode: 'pdf',
+          messageId: duplicateEntry.messageId,
+          pdfFilename: duplicateEntry.pdfFilename,
+          pdfPageCount: duplicateEntry.pdfPageCount || selectedPhotos.length,
+          message: 'Duplicate PDF message prevented: the exact selected photos PDF was already submitted.',
+          whatsappHistory: jobCard.whatsappHistory
+        });
+      }
+
+      const now = new Date();
+      const expectedFilename = buildVehiclePhotoPdfFilename(jobCardNumber);
+      const initialItems = selectedPhotos.map((p, idx) => ({
+        photoId: String(p._id || p.publicId || `photo_${idx}`),
+        url: p.url,
+        photoType: p.photoType || 'Vehicle',
+        status: 'sending',
+        messageId: null,
+        caption: defaultCaption,
+        sentAt: now,
+        error: null
+      }));
+
+      // Persist an atomic 'sending' lock entry before external Meta API call
+      jobCard.whatsappHistory.push({
+        messageId: `pdf_sending_${Date.now()}`,
+        messageIds: [],
+        stage: 'VEHICLE_PHOTOS',
+        deliveryMode: 'pdf',
+        pdfFilename: expectedFilename,
+        pdfPageCount: selectedPhotos.length,
+        pdfSignature,
+        jobCardNo: jobCardNumber,
+        vehicleNumber,
+        photoUrls: selectedPhotos.map(p => p.url),
+        photoIds: selectedPhotos.map(p => String(p._id || p.publicId || p.url)),
+        photoCount: selectedPhotos.length,
+        items: initialItems,
+        recipientPhone: contactCheck.phone,
+        recipientName: customerName,
+        status: 'sending',
+        sentAt: now,
+        lastAttemptAt: now,
+        caption: defaultCaption,
+        error: null,
+        sentBy: req.user ? req.user.name : 'Staff'
+      });
+      await jobCard.save();
+      pendingJobCardDoc = jobCard;
+      pendingHistoryIdx = jobCard.whatsappHistory.length - 1;
+
+      const pdfResult = await generateVehiclePhotosPdf({
+        jobCardNo: jobCardNumber,
+        vehicleNumber,
+        customerName,
+        photos: selectedPhotos,
+        serverBase,
+        mongoose,
+        downloadPhotoStream,
+        photoExists
+      });
+
+      const pdfFileId = await tryStorePdfInGridFs(pdfResult.buffer, pdfResult.filename);
+      const documentUrl = pdfFileId ? `${serverBase}/api/jobcards/photo/${pdfFileId}` : undefined;
+      const bucket = Math.floor(Date.now() / 120000);
+      const idempotencyKey = `wa_jc_pdf_${jobCard._id}_${pdfSignature}_${bucket}`;
+
+      const docSendRes = await sendDocumentMessage({
+        to: contactCheck.phone,
+        pdfBuffer: pdfResult.buffer,
+        documentUrl,
+        filename: pdfResult.filename,
+        caption: defaultCaption,
+        recipientName: customerName,
+        relatedEntity: jobCard._id,
+        onModel: 'JobCard',
+        idempotencyKey
+      });
+
+      const entry = jobCard.whatsappHistory[pendingHistoryIdx];
+      entry.pdfFilename = pdfResult.filename;
+      entry.pdfFileId = pdfFileId;
+      entry.pdfPageCount = pdfResult.pageCount;
+
+      if (docSendRes && (docSendRes.alreadySent || docSendRes.status === 'duplicate_skipped' || docSendRes.status === 'in_flight_skipped')) {
+        entry.status = docSendRes.messageId ? 'accepted' : 'failed';
+        if (docSendRes.messageId) {
+          entry.messageId = docSendRes.messageId;
+          entry.messageIds = [docSendRes.messageId];
+          entry.items.forEach(it => {
+            it.messageId = docSendRes.messageId;
+            it.status = 'accepted';
+          });
+        }
+        await jobCard.save();
+        return res.status(200).json({
+          success: true,
+          duplicatePrevented: true,
+          status: entry.status,
+          deliveryMode: 'pdf',
+          messageId: entry.messageId,
+          pdfFilename: pdfResult.filename,
+          pdfPageCount: pdfResult.pageCount,
+          message: 'Duplicate PDF message prevented cleanly.',
+          whatsappHistory: jobCard.whatsappHistory
+        });
+      }
+
+      if (!docSendRes || !docSendRes.success || !docSendRes.messageId) {
+        throw new Error(docSendRes?.error || 'Meta API did not accept PDF document message.');
+      }
+
+      const sentAt = new Date();
+      entry.messageId = docSendRes.messageId;
+      entry.messageIds = [docSendRes.messageId];
+      entry.status = 'accepted';
+      entry.sentAt = sentAt;
+      entry.lastAttemptAt = sentAt;
+      entry.error = null;
+      entry.items.forEach(it => {
+        it.messageId = docSendRes.messageId;
+        it.status = 'accepted';
+        it.sentAt = sentAt;
+        it.error = null;
+      });
+      await jobCard.save();
+      pendingHistoryIdx = -1; // Saved cleanly
+
+      await logAction(
+        req.user,
+        'JOBCARD_WHATSAPP_PHOTOS_SENT',
+        `Dispatched ${pdfResult.pageCount}-page Vehicle Photos PDF (${pdfResult.filename}) in 1 WhatsApp document message for Job Card ${jobCardNumber} (${vehicleNumber}) to ${contactCheck.masked} (wamid: ${docSendRes.messageId})`,
+        req
+      );
+
+      return res.status(200).json({
+        success: true,
+        status: 'accepted',
+        deliveryMode: 'pdf',
+        messageId: docSendRes.messageId,
+        pdfFilename: pdfResult.filename,
+        pdfPageCount: pdfResult.pageCount,
+        message: 'Vehicle photos PDF accepted by WhatsApp. Waiting for delivery confirmation.',
+        total: selectedPhotos.length,
+        acceptedCount: selectedPhotos.length,
+        failedCount: 0,
+        recipientPhone: contactCheck.masked,
+        whatsappHistory: jobCard.whatsappHistory
+      });
+    }
+
+    // 5b. Legacy/Direct image template dispatch fallback (only if explicitly requested)
     const results = [];
     const items = [];
     let successCount = 0;
@@ -1263,6 +1605,7 @@ async function handleSendWhatsappPhotos(req, res) {
       messageId: validMessageIds[0] || `batch_${Date.now()}`,
       messageIds: validMessageIds,
       stage: 'VEHICLE_PHOTOS',
+      deliveryMode: useDirectImageTemplate ? 'image_template' : 'images',
       jobCardNo: jobCardNumber,
       vehicleNumber,
       ...(useDirectImageTemplate && directTemplateStatus?.templateName ? {
@@ -1294,6 +1637,7 @@ async function handleSendWhatsappPhotos(req, res) {
     return res.status(200).json({
       success: successCount > 0,
       status: historyEntry.status,
+      deliveryMode: historyEntry.deliveryMode,
       message: successCount > 0 ? 'Message accepted by WhatsApp. Waiting for delivery confirmation.' : 'Failed to dispatch photos on WhatsApp.',
       total: selectedPhotos.length,
       acceptedCount: successCount,
@@ -1304,6 +1648,21 @@ async function handleSendWhatsappPhotos(req, res) {
     });
 
   } catch (error) {
+    if (pendingJobCardDoc && pendingHistoryIdx !== -1 && pendingJobCardDoc.whatsappHistory?.[pendingHistoryIdx]) {
+      try {
+        const failedEntry = pendingJobCardDoc.whatsappHistory[pendingHistoryIdx];
+        failedEntry.status = 'failed';
+        failedEntry.failedAt = new Date();
+        failedEntry.error = error.message || 'Failed to dispatch PDF on WhatsApp';
+        failedEntry.errorMessage = failedEntry.error;
+        failedEntry.items?.forEach(it => {
+          it.status = 'failed';
+          it.failedAt = failedEntry.failedAt;
+          it.error = failedEntry.error;
+        });
+        await pendingJobCardDoc.save();
+      } catch (_) {}
+    }
     console.error('[Send WhatsApp Photos Error]:', error);
     res.status(500).json({ error: 'Failed to dispatch photos on WhatsApp: ' + error.message });
   }
@@ -1350,6 +1709,9 @@ router.get('/:id/whatsapp-session', auth, handleWhatsappSession);
 
 router.get('/whatsapp-photos-status', auth, handleWhatsappPhotosStatus);
 router.get('/:id/whatsapp-photos-status', auth, handleWhatsappPhotosStatus);
+
+router.post('/whatsapp-photos-pdf', auth, handleWhatsappPhotosPdf);
+router.post('/:id/whatsapp-photos-pdf', auth, handleWhatsappPhotosPdf);
 
 router.post('/send-whatsapp-photos', auth, handleSendWhatsappPhotos);
 router.post('/:id/send-whatsapp-photos', auth, handleSendWhatsappPhotos);

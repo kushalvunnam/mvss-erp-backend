@@ -184,8 +184,8 @@ router.post('/webhook', async (req, res) => {
                                             }
                                         }
 
-                                        // Check if webhook status is for the template notification message (not individual photos)
-                                        const isTemplateWebhook = h.templateMessageId && h.templateMessageId === messageId && !itemMatched;
+                                        // Check if webhook status is for the template notification message (not individual photos or final PDF)
+                                        const isTemplateWebhook = Boolean(h.templateMessageId && h.templateMessageId === messageId && !itemMatched);
                                         if (isTemplateWebhook) {
                                             h.templateStatus = statusString;
                                             if (statusString === 'delivered') h.templateDeliveredAt = statusTimestamp;
@@ -203,7 +203,31 @@ router.post('/webhook', async (req, res) => {
                                             continue;
                                         }
 
-                                        if (itemMatched || h.messageId === messageId || (h.messageIds && h.messageIds.includes(messageId))) {
+                                        // Handle single combined PDF status updates across both batch entry and all contained photo items
+                                        const isBatchPdfMatch = h.deliveryMode === 'pdf' && (
+                                            h.messageId === messageId ||
+                                            (Array.isArray(h.messageIds) && h.messageIds.includes(messageId))
+                                        );
+
+                                        if (isBatchPdfMatch && Array.isArray(h.items) && h.items.length > 0) {
+                                            for (const it of h.items) {
+                                                it.status = statusString;
+                                                it.messageId = it.messageId || messageId;
+                                                if (statusString === 'sent') it.sentAt = it.sentAt || statusTimestamp;
+                                                else if (statusString === 'delivered') it.deliveredAt = it.deliveredAt || statusTimestamp;
+                                                else if (statusString === 'read') {
+                                                    it.deliveredAt = it.deliveredAt || statusTimestamp;
+                                                    it.readAt = it.readAt || statusTimestamp;
+                                                } else if (statusString === 'failed') {
+                                                    const errObj = status.errors?.[0];
+                                                    it.error = errObj ? `[Code ${errObj.code}] ${errObj.title || 'Error'}: ${errObj.message || ''}` : 'Meta Delivery Failed';
+                                                    it.failedAt = statusTimestamp;
+                                                }
+                                            }
+                                            jcModified = true;
+                                        }
+
+                                        if (isBatchPdfMatch || itemMatched || h.messageId === messageId || (h.messageIds && h.messageIds.includes(messageId))) {
                                             if (Array.isArray(h.items) && h.items.length > 0) {
                                                 const hasDispatchedPhoto = h.items.some(i => Boolean(i.messageId) || ['sent', 'accepted', 'delivered', 'read', 'failed'].includes(i.status));
                                                 if (hasDispatchedPhoto) {
@@ -425,12 +449,13 @@ router.post('/webhook', async (req, res) => {
                                 console.warn('[WhatsApp Webhook] Error checking queued estimate documents:', queuedDocErr.message || queuedDocErr);
                             }
 
-                            // 4. Auto-deliver queued Job Card photos now that customer has engaged (24h window open)
+                            // 4. Auto-deliver queued Job Card photos (single PDF by default) now that customer has engaged (24h window open)
                             try {
                                 const JobCard = require('../models/JobCard');
-                                const { sendImageMessage, isCustomerSessionActive } = require('../services/whatsappService');
-                                const { downloadPhotoStream, photoExists } = require('../utils/gridfs');
-                                const { resolveJobCardPhotoMedia } = require('../utils/photoMedia');
+                                const { sendImageMessage, sendDocumentMessage, isCustomerSessionActive } = require('../services/whatsappService');
+                                const { uploadPhotoFile, downloadPhotoStream, photoExists } = require('../utils/gridfs');
+                                const { resolveJobCardPhotoMedia, streamToBuffer } = require('../utils/photoMedia');
+                                const { generateVehiclePhotosPdf, buildVehiclePhotoPdfFilename } = require('../utils/vehiclePhotoPdf');
                                 const mongoose = require('mongoose');
                                 const digits = String(fromPhone).replace(/\D/g, '');
                                 const last10 = digits.length >= 10 ? digits.slice(-10) : digits;
@@ -458,15 +483,47 @@ router.post('/webhook', async (req, res) => {
                                         );
 
                                         for (const queueItem of matchingEntries) {
-                                            // Atomic lock against concurrent duplicate webhook executions
+                                            const replyNow = new Date();
+                                            const canAtomicLock = mongoose.isValidObjectId(jc._id) &&
+                                                mongoose.isValidObjectId(queueItem._id) &&
+                                                typeof JobCard.findOneAndUpdate === 'function';
+
+                                            if (canAtomicLock) {
+                                                const lockedJc = await JobCard.findOneAndUpdate(
+                                                    {
+                                                        _id: jc._id,
+                                                        whatsappHistory: {
+                                                            $elemMatch: {
+                                                                _id: queueItem._id,
+                                                                status: 'pending_session'
+                                                            }
+                                                        }
+                                                    },
+                                                    {
+                                                        $set: {
+                                                            'whatsappHistory.$.status': 'sending',
+                                                            'whatsappHistory.$.customerReplied': true,
+                                                            'whatsappHistory.$.customerRepliedAt': replyNow
+                                                        }
+                                                    },
+                                                    { new: true }
+                                                );
+                                                if (!lockedJc) {
+                                                    console.log(`[WhatsApp Webhook] Queue ${queueItem._id} already locked by another worker. Skipping duplicate dispatch.`);
+                                                    continue;
+                                                }
+                                            }
+                                            // Update in-memory reference (and persist for non-ObjectId test mocks)
                                             queueItem.status = 'sending';
                                             queueItem.customerReplied = true;
-                                            queueItem.customerRepliedAt = new Date();
-                                            await jc.save();
+                                            queueItem.customerRepliedAt = replyNow;
+                                            if (!canAtomicLock) {
+                                                await jc.save();
+                                            }
 
                                             const vehNo = queueItem.vehicleNumber || jc.vehicleId?.vehicleNumber || jc.vehicleDetails?.vehicleNumber || 'Vehicle';
                                             const jcNo = queueItem.jobCardNo || jc.jobCardNo || 'Job Card';
-                                            console.log(`[WhatsApp Webhook] Auto-delivering queued photos for Job Card ${jcNo} (${vehNo}) to ${fromPhone} (24h window active)`);
+                                            const custName = queueItem.recipientName || jc.customerDetails?.name || 'Valued Customer';
                                             const serverBase = process.env.PUBLIC_API_URL || process.env.API_BASE_URL || 'https://mvss-erp-backend.onrender.com';
                                             const sentWamids = [];
 
@@ -492,8 +549,134 @@ router.post('/webhook', async (req, res) => {
 
                                         const totalPhotos = queueItem.items.length;
                                         const batchKey = queueItem._id || queueItem.templateMessageId || (queueItem.templateSubmittedAt ? new Date(queueItem.templateSubmittedAt).getTime() : Date.now());
-
                                         const canAtomicPersist = mongoose.isValidObjectId(jc._id) && mongoose.isValidObjectId(queueItem._id);
+
+                                        // Default PDF mode: deliver all queued photos in ONE WhatsApp document message
+                                        if (queueItem.deliveryMode !== 'images') {
+                                            console.log(`[WhatsApp Webhook] Auto-delivering queued PDF (${totalPhotos} photos) for Job Card ${jcNo} (${vehNo}) to ${fromPhone} (24h window active)`);
+                                            let pdfBuffer = null;
+                                            let pdfFilename = queueItem.pdfFilename || buildVehiclePhotoPdfFilename(jcNo);
+                                            let pdfFileId = queueItem.pdfFileId || null;
+
+                                            try {
+                                                // Try loading pre-generated PDF from GridFS cache if available
+                                                if (pdfFileId && mongoose.isValidObjectId(pdfFileId) && mongoose.connection?.readyState === 1) {
+                                                    try {
+                                                        const existsMeta = await photoExists(pdfFileId);
+                                                        if (existsMeta) {
+                                                            const stream = downloadPhotoStream(pdfFileId);
+                                                            pdfBuffer = await streamToBuffer(stream);
+                                                        }
+                                                    } catch (gridReadErr) {
+                                                        console.warn(`[WhatsApp Webhook] Could not read cached PDF '${pdfFileId}' from GridFS; regenerating:`, gridReadErr.message);
+                                                        pdfBuffer = null;
+                                                    }
+                                                }
+
+                                                // Fallback/Regenerate PDF cleanly from untouched original JobCard photos
+                                                if (!pdfBuffer || pdfBuffer.length === 0) {
+                                                    const orderedPhotos = [];
+                                                    for (const item of queueItem.items) {
+                                                        const matched = (jc.photos || []).find(p =>
+                                                            String(p._id || p.publicId || p.url) === String(item.photoId) || (item.url && p.url === item.url)
+                                                        );
+                                                        if (matched) orderedPhotos.push(matched);
+                                                        else if (item.url) orderedPhotos.push({ url: item.url, photoType: item.photoType });
+                                                    }
+                                                    const pdfResult = await generateVehiclePhotosPdf({
+                                                        jobCardNo: jcNo,
+                                                        vehicleNumber: vehNo,
+                                                        customerName: custName,
+                                                        photos: orderedPhotos,
+                                                        serverBase,
+                                                        mongoose,
+                                                        downloadPhotoStream,
+                                                        photoExists
+                                                    });
+                                                    pdfBuffer = pdfResult.buffer;
+                                                    pdfFilename = pdfResult.filename || pdfFilename;
+                                                    if (!pdfFileId && mongoose.connection?.readyState === 1 && mongoose.connection?.db) {
+                                                        try {
+                                                            const newId = await uploadPhotoFile(pdfBuffer, pdfFilename, 'application/pdf');
+                                                            if (newId) pdfFileId = String(newId);
+                                                        } catch (_) {}
+                                                    }
+                                                }
+
+                                                let docCaption = String(queueItem.caption || `Hello ${custName}, please find all ${totalPhotos} vehicle photos in this PDF for Vehicle ${vehNo} (Job Card ${jcNo}) at MVSS Automobiles.`).trim();
+                                                if (!docCaption.includes(jcNo) || !docCaption.includes(vehNo)) {
+                                                    docCaption = `${docCaption} (Vehicle: ${vehNo} | Job Card: ${jcNo})`;
+                                                }
+
+                                                const docRes = await sendDocumentMessage({
+                                                    to: fromPhone,
+                                                    pdfBuffer,
+                                                    documentUrl: pdfFileId ? `${serverBase}/api/jobcards/photo/${pdfFileId}` : undefined,
+                                                    filename: pdfFilename,
+                                                    caption: docCaption,
+                                                    recipientName: custName,
+                                                    relatedEntity: jc._id,
+                                                    onModel: 'JobCard',
+                                                    idempotencyKey: `auto_pdf_${jc._id}_${batchKey}`
+                                                });
+
+                                                if (docRes && docRes.messageId) {
+                                                    const sentAt = new Date();
+                                                    const freshJc = canAtomicPersist ? await JobCard.findById(jc._id) : null;
+                                                    const freshQueue = (freshJc && typeof freshJc.whatsappHistory?.id === 'function' ? freshJc.whatsappHistory.id(queueItem._id) : null) || queueItem;
+
+                                                    freshQueue.deliveryMode = 'pdf';
+                                                    freshQueue.pdfFilename = pdfFilename;
+                                                    freshQueue.pdfFileId = pdfFileId;
+                                                    freshQueue.pdfPageCount = totalPhotos;
+                                                    freshQueue.autoDeliveredAt = sentAt;
+                                                    freshQueue.sentAt = sentAt;
+                                                    freshQueue.lastAttemptAt = sentAt;
+                                                    freshQueue.messageId = docRes.messageId;
+                                                    freshQueue.messageIds = [docRes.messageId];
+                                                    freshQueue.error = null;
+                                                    freshQueue.errorMessage = null;
+
+                                                    // Preserve delivered/read if webhook already arrived while upload completed
+                                                    const curItems = freshQueue.items || queueItem.items || [];
+                                                    curItems.forEach((it) => {
+                                                        if (!['delivered', 'read'].includes(it.status)) {
+                                                            it.status = 'sent';
+                                                        }
+                                                        it.messageId = docRes.messageId;
+                                                        it.sentAt = it.sentAt || sentAt;
+                                                        it.error = null;
+                                                    });
+
+                                                    const allRead = curItems.length > 0 && curItems.every(i => i.status === 'read');
+                                                    const allDelivered = curItems.length > 0 && curItems.every(i => i.status === 'delivered' || i.status === 'read');
+                                                    if (!['delivered', 'read'].includes(freshQueue.status)) {
+                                                        freshQueue.status = allRead ? 'read' : (allDelivered ? 'delivered' : 'accepted');
+                                                    }
+
+                                                    await (freshJc || jc).save();
+                                                    console.log(`[WhatsApp Webhook] Auto-delivered 1 PDF document (${pdfFilename}, ${totalPhotos} pages, wamid=${docRes.messageId}) for ${fromPhone} (Job Card ${jcNo}).`);
+                                                } else {
+                                                    throw new Error(docRes?.error || 'Meta API did not return a message ID for PDF document.');
+                                                }
+                                            } catch (pdfAutoErr) {
+                                                console.error('[WhatsApp Webhook] Auto-deliver PDF error:', pdfAutoErr.message || pdfAutoErr);
+                                                const failAt = new Date();
+                                                queueItem.status = 'failed';
+                                                queueItem.failedAt = failAt;
+                                                queueItem.error = pdfAutoErr.message || 'Failed to send queued PDF after customer reply.';
+                                                queueItem.errorMessage = queueItem.error;
+                                                queueItem.items.forEach(it => {
+                                                    it.status = 'failed';
+                                                    it.failedAt = failAt;
+                                                    it.error = queueItem.error;
+                                                });
+                                                await jc.save();
+                                            }
+                                            continue;
+                                        }
+
+                                        console.log(`[WhatsApp Webhook] Auto-delivering queued legacy image batch for Job Card ${jcNo} (${vehNo}) to ${fromPhone}`);
 
                                         for (let pIdx = 0; pIdx < totalPhotos; pIdx++) {
                                             const item = queueItem.items[pIdx];
