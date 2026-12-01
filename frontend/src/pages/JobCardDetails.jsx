@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { API_BASE_URL, OWNER_SUPPORT_NUMBER } from '../config';
 import { 
   FileText, 
@@ -92,6 +93,7 @@ const getStatusBadgeClass = (status) => {
 };
 
 export default function JobCardDetails({ jcId, token, user, onBack, onCreateEstimate, onViewEstimate, onConvertInvoice, onEdit }) {
+  const navigate = useNavigate();
   const [jc, setJc] = useState(null);
   const [brokenImages, setBrokenImages] = useState({});
   const galleryFileInputRef = useRef(null);
@@ -171,29 +173,66 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
     setSelectedPhotoIds(new Set());
   };
 
-  const checkCustomerSession = async (phoneToCheck) => {
-    if (!phoneToCheck) return;
+  const normalizeCustomerWhatsAppNumber = (rawPhone) => {
+    if (!rawPhone) return '';
+    const str = String(rawPhone).trim();
+    if (!str) return '';
+    const hasPlus = str.startsWith('+');
+    const hasDoubleZero = str.startsWith('00');
+    let cleaned = str.replace(/\D/g, '');
+    if (hasDoubleZero && cleaned.length > 10) cleaned = cleaned.substring(2);
+    if (cleaned.length < 7 || cleaned.length > 15 || /^(\d)\1+$/.test(cleaned)) return '';
+
+    if (hasPlus || hasDoubleZero) {
+      if (cleaned.length === 13 && cleaned.startsWith('910') && /^[6-9]/.test(cleaned.substring(3))) {
+        return `+91${cleaned.substring(3)}`;
+      }
+      if (cleaned.length === 10 && (/^[7-9]/.test(cleaned) || (cleaned.startsWith('6') && !cleaned.startsWith('65')))) {
+        return `+91${cleaned}`;
+      }
+      return cleaned.length >= 10 ? `+${cleaned}` : '';
+    }
+    if (cleaned.length === 10 && /^[6-9]/.test(cleaned)) return `+91${cleaned}`;
+    if (cleaned.length === 11 && cleaned.startsWith('0') && /^[6-9]/.test(cleaned.substring(1))) return `+91${cleaned.substring(1)}`;
+    if (cleaned.length === 13 && cleaned.startsWith('910') && /^[6-9]/.test(cleaned.substring(3))) return `+91${cleaned.substring(3)}`;
+    if (cleaned.length === 12 && cleaned.startsWith('91') && /^[6-9]/.test(cleaned.substring(2))) return `+${cleaned}`;
+    if (cleaned.length >= 10 && cleaned.length <= 15) return `+${cleaned}`;
+    return '';
+  };
+
+  const getLinkedCustomerInfo = () => {
+    const custObj = jc?.customerId && typeof jc.customerId === 'object' ? jc.customerId : null;
+    const customerIdStr = custObj?._id ? String(custObj._id) : (typeof jc?.customerId === 'string' ? jc.customerId : null);
+    const customerName = custObj?.name || jc?.customerName || jc?.customerDetails?.name || 'Customer';
+    const rawSavedPhone = custObj
+      ? (custObj.mobile || custObj.phone || custObj.contactNumber || '')
+      : (jc?.customerDetails?.mobile || jc?.customerMobile || '');
+    const normalizedPhone = normalizeCustomerWhatsAppNumber(rawSavedPhone);
+    return {
+      customerId: customerIdStr,
+      customerName,
+      rawSavedPhone: String(rawSavedPhone || '').trim(),
+      normalizedPhone
+    };
+  };
+
+  const checkCustomerSession = async () => {
     const targetId = jc?._id || jcId || jc?.jobCardNo;
+    if (!targetId) return;
     setIsCheckingSession(true);
     try {
       let data = null;
-      if (targetId) {
-        const res = await fetch(`${API_BASE_URL}/jobcards/whatsapp-session?jobCardId=${encodeURIComponent(targetId)}&phone=${encodeURIComponent(phoneToCheck)}`, {
-          headers: { Authorization: `Bearer ${token}` }
-        });
-        if (res.ok) {
-          data = await res.json();
-        }
+      const res = await fetch(`${API_BASE_URL}/jobcards/whatsapp-session?jobCardId=${encodeURIComponent(targetId)}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (res.ok) {
+        data = await res.json();
       }
 
-      // Fallback to standalone whatsapp session check if jobcard route was unavailable or failed
-      if (!data) {
-        const fbRes = await fetch(`${API_BASE_URL}/whatsapp/session-status?phone=${encodeURIComponent(phoneToCheck)}`, {
-          headers: { Authorization: `Bearer ${token}` }
-        });
-        if (fbRes.ok) {
-          data = await fbRes.json();
-        }
+      if (data?.displayPhone) {
+        setWhatsAppRecipientPhone(data.displayPhone);
+      } else if (data?.missingPhone || data?.valid === false) {
+        setWhatsAppRecipientPhone('');
       }
 
       if (data?.templateInfo) {
@@ -342,19 +381,18 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
       alert('Please select at least one photo to share on WhatsApp.');
       return;
     }
-    const customerPhone = jc.customerMobile || jc.customerId?.mobile || jc.customerId?.phone || jc.customerDetails?.mobile || '';
-    const customerName = jc.customerName || jc.customerId?.name || jc.customerDetails?.name || 'Customer';
+    const { customerName, normalizedPhone } = getLinkedCustomerInfo();
     const jcNo = jc.jobCardNo || jc.jobCardNumber || 'Job Card';
     const vehNo = jc.vehicleNumber || jc.vehicleId?.vehicleNumber || jc.vehicleDetails?.vehicleNumber || 'Vehicle';
 
-    setWhatsAppRecipientPhone(customerPhone);
+    setWhatsAppRecipientPhone(normalizedPhone);
     setWhatsAppCustomMessage(`Hello ${customerName}, please find ${idsToUse.size > 1 ? `all ${idsToUse.size} vehicle photos` : 'the vehicle photo'} in this PDF for Vehicle ${vehNo} (Job Card ${jcNo}) at MVSS Automobiles.`);
     setWhatsAppSendStatus(null);
     setLiveDeliveryStatus('idle');
     revokePdfPreview();
     setPdfPreviewFilename(formatVehiclePhotoPdfFilename(jcNo));
     setIsWhatsAppModalOpen(true);
-    checkCustomerSession(customerPhone);
+    checkCustomerSession();
   };
 
   const fetchPhotosPdfBlob = async (disposition = 'inline') => {
@@ -426,8 +464,13 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
       alert('Please select at least one photo to share on WhatsApp.');
       return;
     }
-    if (!whatsAppRecipientPhone || !whatsAppRecipientPhone.trim()) {
-      alert('Customer WhatsApp / mobile number is required.');
+    const cleanPhone = normalizeCustomerWhatsAppNumber(whatsAppRecipientPhone);
+    if (!cleanPhone || sessionInfo?.valid === false) {
+      alert('Customer does not have a valid saved mobile number. Please update the customer profile first.');
+      return;
+    }
+    if (templateStatusInfo?.phoneConnection?.checked && templateStatusInfo.phoneConnection.connected === false) {
+      alert('WhatsApp sender registration is not active on Meta Cloud API yet. Complete registration before sending.');
       return;
     }
 
@@ -453,7 +496,7 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
         body: JSON.stringify({
           jobCardId: targetId,
           photoIds: Array.from(selectedPhotoIds),
-          phone: whatsAppRecipientPhone.trim(),
+          phone: cleanPhone,
           customMessage: whatsAppCustomMessage.trim(),
           action: sendAction,
           deliveryMode: 'pdf'
@@ -4394,37 +4437,68 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
               )}
             </div>
 
-            {/* Recipient WhatsApp Phone */}
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  Customer WhatsApp / Mobile Number *
-                </label>
-                {sessionInfo && (
-                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
-                    sessionInfo.active
-                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
-                      : 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
-                  }`}>
-                    {sessionInfo.active ? '24h Session Active' : '24h Session Expired'}
-                  </span>
-                )}
-              </div>
-              <input
-                type="text"
-                value={whatsAppRecipientPhone}
-                onChange={(e) => {
-                  setWhatsAppRecipientPhone(e.target.value);
-                }}
-                onBlur={() => checkCustomerSession(whatsAppRecipientPhone)}
-                placeholder="e.g. 9876543210"
-                disabled={isSendingWhatsApp}
-                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
-              />
-              <p className="text-[10px] text-slate-400 mt-1">
-                WhatsApp messages will be sent using MVSS Automobiles official WhatsApp Cloud API.
-              </p>
-            </div>
+            {/* Recipient WhatsApp Phone (Auto-Fetched Read-Only from Customer Record) */}
+            {(() => {
+              const { customerId: linkedCustomerId, customerName: linkedCustomerName } = getLinkedCustomerInfo();
+              const hasValidPhone = Boolean(whatsAppRecipientPhone && sessionInfo?.valid !== false && !sessionInfo?.missingPhone);
+              return (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                      Customer WhatsApp Number (Read-Only)
+                    </label>
+                    {hasValidPhone && sessionInfo && (
+                      <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase ${
+                        sessionInfo.active
+                          ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+                          : 'bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300'
+                      }`}>
+                        {sessionInfo.active ? '24h Session Active' : '24h Session Expired'}
+                      </span>
+                    )}
+                  </div>
+
+                  {hasValidPhone ? (
+                    <div className="flex items-center justify-between gap-2 bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5">
+                      <span className="text-xs font-mono font-black text-slate-900 dark:text-white select-all">
+                        {whatsAppRecipientPhone}
+                      </span>
+                      <span className="px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300 text-[9px] font-black uppercase tracking-wider shrink-0">
+                        From Customer Record
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="p-3.5 rounded-2xl border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-800 dark:text-rose-200 space-y-2.5">
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                        <div>
+                          <div className="font-black uppercase tracking-wide">Customer Mobile Number Missing or Invalid</div>
+                          <p className="text-[11px] mt-0.5 opacity-90">
+                            {sessionInfo?.reason || `No valid WhatsApp number is saved for ${linkedCustomerName}. Update the customer's mobile number before sending photos.`}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          revokePdfPreview();
+                          setIsWhatsAppModalOpen(false);
+                          navigate(linkedCustomerId ? `/customers?edit=${encodeURIComponent(linkedCustomerId)}` : '/customers');
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-black uppercase tracking-wider transition-colors cursor-pointer"
+                      >
+                        <Edit2 className="w-3.5 h-3.5" />
+                        <span>Update Customer Mobile Number</span>
+                      </button>
+                    </div>
+                  )}
+
+                  <p className="text-[10px] text-slate-400 mt-1">
+                    Normalized automatically from the linked Customer profile. Official sender: +91 91771 77509.
+                  </p>
+                </div>
+              );
+            })()}
 
             {/* Meta Template, Session Window & Sender Connection Alerts */}
             {templateStatusInfo && (
@@ -4434,10 +4508,14 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                     <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                     <div>
                       <div className="font-black uppercase tracking-wide">
-                        WhatsApp Sender {templateStatusInfo.phoneConnection.status || 'DISCONNECTED'} on Meta
+                        WhatsApp Sender Not Registered ({templateStatusInfo.phoneConnection.status || 'DISCONNECTED'})
                       </div>
                       <p className="text-[11px] mt-0.5 opacity-90">
-                        Official sender +91 91771 77509 (Phone ID: {templateStatusInfo.phoneNumberId}) is currently {templateStatusInfo.phoneConnection.status || 'DISCONNECTED'} ({templateStatusInfo.phoneConnection.platformType || 'ON_PREMISE'} / {templateStatusInfo.phoneConnection.codeVerificationStatus || 'NOT_VERIFIED'}). Meta will reject outbound messages (Error 133010) until reconnected in Meta WhatsApp Manager.
+                        Official sender +91 91771 77509 (Phone ID: {templateStatusInfo.phoneNumberId}, WABA ID: {templateStatusInfo.wabaId}) reports{' '}
+                        <code>status={templateStatusInfo.phoneConnection.status || 'DISCONNECTED'}</code>,{' '}
+                        <code>platform_type={templateStatusInfo.phoneConnection.platformType || 'ON_PREMISE'}</code>,{' '}
+                        <code>code_verification_status={templateStatusInfo.phoneConnection.codeVerificationStatus || 'NOT_VERIFIED'}</code>.{' '}
+                        Cloud API sending is blocked until verified via OTP and registered with the owner&apos;s 6-digit Two-Step Verification PIN.
                       </p>
                     </div>
                   </div>
@@ -4538,6 +4616,9 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                 disabled={
                   isSendingWhatsApp ||
                   !whatsAppRecipientPhone.trim() ||
+                  sessionInfo?.valid === false ||
+                  sessionInfo?.missingPhone ||
+                  (templateStatusInfo?.phoneConnection?.checked && templateStatusInfo.phoneConnection.connected === false) ||
                   selectedPhotoIds.size === 0 ||
                   liveDeliveryStatus === 'delivered' ||
                   liveDeliveryStatus === 'read' ||

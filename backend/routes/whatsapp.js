@@ -1296,10 +1296,14 @@ router.patch('/automations', auth, restrictTo('Admin', 'Super Admin'), (req, res
     });
 });
 
-// Standalone endpoint for live photo template status (Meta approval & WABA verification)
-router.get('/photo-template-status', (req, res) => {
+// Standalone endpoint for live photo template & sender registration status (Meta approval & WABA verification)
+router.get('/photo-template-status', async (req, res) => {
     try {
-        const { getPhotoTemplateStatus } = require('../services/whatsappService');
+        const { getPhotoTemplateStatus, verifyLiveSenderRegistration } = require('../services/whatsappService');
+        const token = process.env.META_WA_ACCESS_TOKEN;
+        if (token && !token.startsWith('test_') && typeof verifyLiveSenderRegistration === 'function') {
+            await verifyLiveSenderRegistration({ forceRefresh: req.query.refresh === 'true' });
+        }
         const statusInfo = getPhotoTemplateStatus();
         return res.json({
             success: true,
@@ -1307,6 +1311,29 @@ router.get('/photo-template-status', (req, res) => {
         });
     } catch (err) {
         return res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// Admin endpoint to register configured Phone Number ID on Cloud API using authorized 6-digit PIN from owner
+router.post('/register-phone', auth, restrictTo('Admin', 'Super Admin'), async (req, res) => {
+    try {
+        const { registerPhoneWithPin } = require('../services/whatsappService');
+        const pin = req.body?.pin;
+        const result = await registerPhoneWithPin({ pin });
+        return res.status(result.success ? 200 : 400).json({
+            success: result.success,
+            phoneConnection: result.phoneConnection,
+            message: result.success
+                ? 'WhatsApp sender phone number is registered and CONNECTED on Cloud API.'
+                : 'Cloud API registration did not complete.'
+        });
+    } catch (err) {
+        return res.status(err.code === 'OTP_VERIFICATION_REQUIRED' ? 400 : 500).json({
+            success: false,
+            code: err.code || null,
+            phoneConnection: err.phoneConnection || null,
+            error: err.message
+        });
     }
 });
 

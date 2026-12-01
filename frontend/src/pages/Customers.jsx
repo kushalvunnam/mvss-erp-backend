@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { API_BASE_URL } from '../config';
 import InternationalPhoneInput from '../components/InternationalPhoneInput';
 import { Search, Plus, Edit2, Calendar, FileText, Receipt, ShieldAlert, Trash2, X } from 'lucide-react';
@@ -7,6 +8,8 @@ import { Search, Plus, Edit2, Calendar, FileText, Receipt, ShieldAlert, Trash2, 
 import { getCachedData, setCachedData } from '../utils/apiCache';
 
 export default function Customers({ token, user }) {
+  const location = useLocation();
+  const navigate = useNavigate();
   const [customers, setCustomers] = useState(() => getCachedData(`${API_BASE_URL}/customers?search=&type=`) || []);
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -112,6 +115,39 @@ export default function Customers({ token, user }) {
     }
   };
 
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    const editId = params.get('edit');
+    if (!editId) return;
+
+    const matched = customers.find(c => String(c._id) === String(editId));
+    if (matched) {
+      handleOpenEdit(matched);
+      navigate('/customers', { replace: true });
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE_URL}/customers/${encodeURIComponent(editId)}`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (res.ok && !cancelled) {
+          const doc = await res.json();
+          const customerDoc = doc?.customer || doc;
+          if (customerDoc && customerDoc._id) {
+            handleOpenEdit(customerDoc);
+            navigate('/customers', { replace: true });
+          }
+        }
+      } catch (_) {}
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [location.search, customers, token]);
+
   const handleOpenAdd = () => {
     setIsSubmitting(false);
     setFormData({
@@ -130,7 +166,7 @@ export default function Customers({ token, user }) {
   };
 
   const handleOpenEdit = (c, e) => {
-    e.stopPropagation(); // prevent opening details panel
+    if (e && typeof e.stopPropagation === 'function') e.stopPropagation(); // prevent opening details panel
     setIsSubmitting(false);
     setFormData({
       name: c.name,

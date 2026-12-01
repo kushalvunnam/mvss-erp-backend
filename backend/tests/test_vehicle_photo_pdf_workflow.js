@@ -245,6 +245,7 @@ async function runTests() {
     const mockJobCards = new Map();
 
     // Stub models & services before requiring routers
+    const realWhatsappService = require('../services/whatsappService');
     const waServicePath = require.resolve('../services/whatsappService');
     const waLogPath = require.resolve('../models/WhatsAppLog');
     const jcModelPath = require.resolve('../models/JobCard');
@@ -383,16 +384,14 @@ async function runTests() {
     };
     require.cache[waLogPath] = { id: waLogPath, filename: waLogPath, loaded: true, exports: MockWhatsAppLog };
 
+    let senderRegisteredFlag = true;
     require.cache[waServicePath] = {
       id: waServicePath,
       filename: waServicePath,
       loaded: true,
       exports: {
-        validateCustomerContact: (_cust, phone) => ({
-          valid: true,
-          phone: String(phone).replace(/\D/g, ''),
-          masked: '+91****2742'
-        }),
+        normalizePhoneNumber: realWhatsappService.normalizePhoneNumber,
+        validateCustomerContact: realWhatsappService.validateCustomerContact,
         getCustomerSessionStatus: async () => ({
           active: sessionActiveFlag,
           hoursRemaining: sessionActiveFlag ? 22 : 0
@@ -402,8 +401,33 @@ async function runTests() {
           approved: true,
           status: 'APPROVED',
           templateName: 'mvss_vehicle_photos_available',
-          language: 'en'
+          language: 'en',
+          phoneConnection: {
+            checked: true,
+            connected: senderRegisteredFlag,
+            status: senderRegisteredFlag ? 'CONNECTED' : 'DISCONNECTED',
+            platformType: senderRegisteredFlag ? 'CLOUD_API' : 'ON_PREMISE',
+            codeVerificationStatus: senderRegisteredFlag ? 'VERIFIED' : 'NOT_VERIFIED'
+          }
         }),
+        verifyLiveSenderRegistration: async () => ({
+          registered: senderRegisteredFlag,
+          phoneConnection: {
+            checked: true,
+            connected: senderRegisteredFlag,
+            status: senderRegisteredFlag ? 'CONNECTED' : 'DISCONNECTED',
+            platformType: senderRegisteredFlag ? 'CLOUD_API' : 'ON_PREMISE',
+            codeVerificationStatus: senderRegisteredFlag ? 'VERIFIED' : 'NOT_VERIFIED'
+          }
+        }),
+        ensureSenderRegistered: async () => {
+          if (!senderRegisteredFlag) {
+            const err = new Error('WhatsApp sender +91 91771 77509 is DISCONNECTED / ON_PREMISE and must be registered.');
+            err.code = 'SENDER_NOT_REGISTERED';
+            throw err;
+          }
+          return { registered: true };
+        },
         sendDocumentMessage: async (args) => {
           const wamid = `wamid.DOC_${docDispatchCalls.length + 1}_${Date.now()}`;
           docDispatchCalls.push({ ...args, wamid });
@@ -635,6 +659,95 @@ async function runTests() {
     }
 
     console.log('✔ TEST 5 PASSED: Expired session template -> queued PDF -> reply auto-delivery -> originals preserved.\n');
+
+    // -------------------------------------------------------------------------
+    // TEST 6: Customer Indian Phone Auto-Populate, Normalization, Missing Phone, 3-Photo PDF & Sender Registration Guard
+    // -------------------------------------------------------------------------
+    console.log('--- TEST 6: Auto Customer Phone, Normalization, Missing Phone, 3 Photos & Registration Guard ---');
+    assert.strictEqual(realWhatsappService.normalizePhoneNumber('+91 (800) 809-2742'), '918008092742');
+    assert.strictEqual(realWhatsappService.normalizePhoneNumber('08008-092 742'), '918008092742');
+    assert.strictEqual(realWhatsappService.normalizePhoneNumber('+91 08008092742'), '918008092742');
+    assert.strictEqual(realWhatsappService.normalizePhoneNumber('8008092742'), '918008092742');
+
+    // 6A. Customer with formatted Indian mobile (spaces/brackets/hyphens) -> auto-fetched without phone in POST body
+    const jcIndian = wrapDoc({
+      _id: 'jc_pdf_indian_cust',
+      jobCardNo: 'MVSS/JC/26-27/189',
+      customerId: { _id: 'cust_ind', name: 'Indian Format Customer', mobile: '+91 (800) 809-2742' },
+      vehicleId: { _id: 'veh_ind', vehicleNumber: 'TS09AF1345' },
+      photos: testJc.photos,
+      whatsappHistory: []
+    });
+    mockJobCards.set(jcIndian._id, jcIndian);
+
+    const sessionIndRes = await axios.get(`${baseUrl}/api/jobcards/whatsapp-session?jobCardId=${jcIndian._id}`, {
+      headers: { Authorization: `Bearer ${adminToken}` }
+    });
+    assert.strictEqual(sessionIndRes.data.valid, true);
+    assert.strictEqual(sessionIndRes.data.displayPhone, '+918008092742', 'Must auto-normalize into +91 international format');
+    assert.strictEqual(sessionIndRes.data.missingPhone, false);
+
+    // Omitting `phone` in body uses linked Customer number cleanly for 3-photo PDF
+    const send3Res = await axios.post(`${baseUrl}/api/jobcards/send-whatsapp-photos`, {
+      jobCardId: jcIndian._id,
+      photoIds: ['ph_1', 'ph_2', 'ph_3'],
+      action: 'send_pdf'
+    }, { headers: { Authorization: `Bearer ${adminToken}` } });
+    assert.strictEqual(send3Res.status, 200);
+    assert.strictEqual(send3Res.data.pdfPageCount, 3, '3 selected photos must produce 1 3-page PDF');
+    assert.strictEqual(docDispatchCalls.length, 4);
+    assert.strictEqual(docDispatchCalls[3].to, '918008092742');
+    assert.strictEqual(inspectPdfBuffer(docDispatchCalls[3].pdfBuffer).pageCount, 3);
+
+    // Mismatched phone rejected cleanly
+    const mismatchRes = await axios.post(`${baseUrl}/api/jobcards/send-whatsapp-photos`, {
+      jobCardId: jcIndian._id,
+      photoIds: ['ph_1', 'ph_2'],
+      phone: '+91 9999988888',
+      action: 'send_pdf'
+    }, { headers: { Authorization: `Bearer ${adminToken}` }, validateStatus: () => true });
+    assert.strictEqual(mismatchRes.status, 400, 'Spoofed/mismatched phone must be rejected');
+
+    // 6B. Customer without mobile number -> clear error + missingPhone flag, zero fallback
+    const jcNoPhone = wrapDoc({
+      _id: 'jc_pdf_no_phone',
+      jobCardNo: 'MVSS/JC/26-27/190',
+      customerId: { _id: 'cust_nophone', name: 'No Phone Customer', mobile: '' },
+      customerDetails: { name: 'No Phone Customer', mobile: '918008092742' }, // stale fallback must NOT be used when customerId exists with empty mobile!
+      vehicleId: { _id: 'veh_nophone', vehicleNumber: 'TS09AF0000' },
+      photos: testJc.photos,
+      whatsappHistory: []
+    });
+    mockJobCards.set(jcNoPhone._id, jcNoPhone);
+
+    const sessionNoPhoneRes = await axios.get(`${baseUrl}/api/jobcards/whatsapp-session?jobCardId=${jcNoPhone._id}`, {
+      headers: { Authorization: `Bearer ${adminToken}` }
+    });
+    assert.strictEqual(sessionNoPhoneRes.data.valid, false);
+    assert.strictEqual(sessionNoPhoneRes.data.missingPhone, true);
+    assert.strictEqual(sessionNoPhoneRes.data.customerId, 'cust_nophone');
+
+    const sendNoPhoneRes = await axios.post(`${baseUrl}/api/jobcards/send-whatsapp-photos`, {
+      jobCardId: jcNoPhone._id,
+      photoIds: ['ph_1', 'ph_2'],
+      action: 'send_pdf'
+    }, { headers: { Authorization: `Bearer ${adminToken}` }, validateStatus: () => true });
+    assert.strictEqual(sendNoPhoneRes.status, 400);
+    assert.strictEqual(sendNoPhoneRes.data.missingCustomerPhone, true);
+    assert.strictEqual(docDispatchCalls.length, 4, 'Must not send any WhatsApp message without saved customer phone');
+
+    // 6C. Sender disconnected/unregistered blocks outbound dispatch BEFORE calling Meta
+    senderRegisteredFlag = false;
+    const blockedRegRes = await axios.post(`${baseUrl}/api/jobcards/send-whatsapp-photos`, {
+      jobCardId: jcIndian._id,
+      photoIds: ['ph_1', 'ph_4'],
+      action: 'send_pdf'
+    }, { headers: { Authorization: `Bearer ${adminToken}` }, validateStatus: () => true });
+    assert.strictEqual(blockedRegRes.status, 400);
+    assert.strictEqual(blockedRegRes.data.senderNotRegistered, true);
+    assert.strictEqual(docDispatchCalls.length, 4, 'Unregistered sender must block sending BEFORE calling Meta API');
+    senderRegisteredFlag = true;
+    console.log('✔ TEST 6 PASSED: Customer mobile auto-fetch, Indian normalization, missing mobile guard, 3-photo PDF & sender registration guard passed.\n');
 
     server.close();
     console.log('ALL VEHICLE PHOTO PDF TESTS PASSED CLEANLY.');

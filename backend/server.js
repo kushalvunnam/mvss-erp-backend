@@ -126,8 +126,42 @@ const PORT = process.env.PORT || 10000;
 // Enable HTTP Response Compression (Gzip / Brotli)
 app.use(compression());
 
-// Enable CORS & Request Parsing
-app.use(cors());
+// Enable strict production CORS & Preflight Support
+const ALLOWED_CORS_ORIGINS = new Set([
+  'https://www.mvssautomobiles.com',
+  'https://mvssautomobiles.com',
+  'https://mvss-workshop.vercel.app',
+  ...(process.env.CORS_ALLOWED_ORIGINS
+    ? process.env.CORS_ALLOWED_ORIGINS.split(',').map(s => s.trim()).filter(Boolean)
+    : []),
+  ...(process.env.FRONTEND_URL ? [process.env.FRONTEND_URL.trim()] : [])
+]);
+
+const isAllowedCorsOrigin = (origin) => {
+  if (!origin) return true; // Non-browser / server-to-server requests
+  const cleanOrigin = String(origin).trim().replace(/\/+$/, '');
+  if (ALLOWED_CORS_ORIGINS.has(cleanOrigin)) return true;
+  if (/^https:\/\/mvss-workshop-[a-z0-9-]+\.vercel\.app$/i.test(cleanOrigin)) return true;
+  if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(cleanOrigin)) return true;
+  return false;
+};
+
+const corsOptions = {
+  origin: (origin, callback) => {
+    if (isAllowedCorsOrigin(origin)) {
+      return callback(null, origin ? String(origin).trim().replace(/\/+$/, '') : true);
+    }
+    return callback(null, false);
+  },
+  credentials: true,
+  methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Authorization', 'Content-Type', 'X-Requested-With', 'Accept', 'Origin', 'Cache-Control'],
+  exposedHeaders: ['Content-Disposition', 'X-PDF-Filename', 'X-PDF-Page-Count'],
+  optionsSuccessStatus: 204
+};
+
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 
 // Global Request Logger Middleware
 app.use((req, res, next) => {
@@ -407,8 +441,8 @@ app.get('/api', (req, res) => {
   res.json({ 
     success: true, 
     message: 'AutoWorkshop Pro API is running.',
-    version: 'production-v2.7.0-direct-image-template-no-reply',
-    description: 'Official WhatsApp Cloud API (+91 91771 77509, Phone ID: 1372086429332074, WABA: 1185500474138946), durable photo queue, and verified webhook delivery tracking'
+    version: 'production-v2.8.0-vehicle-photos-pdf-cors-audit',
+    description: 'Official WhatsApp Cloud API (+91 91771 77509, Phone ID: 1372086429332074, WABA: 1185500474138946), single-PDF vehicle photo delivery, strict customer phone resolution, and production CORS'
   });
 });
 
@@ -425,6 +459,12 @@ app.use((err, req, res, next) => {
   console.error('[API Error]:', err);
   if (res.headersSent) {
     return next(err);
+  }
+  const reqOrigin = req.headers?.origin;
+  if (reqOrigin && isAllowedCorsOrigin(reqOrigin)) {
+    res.setHeader('Access-Control-Allow-Origin', String(reqOrigin).trim().replace(/\/+$/, ''));
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Vary', 'Origin');
   }
   res.status(err.status || 500).json({
     success: false,

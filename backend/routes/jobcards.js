@@ -773,6 +773,16 @@ async function findJobCardByIdentifier(identifier, populate = true) {
   return card;
 }
 
+// Resolve customer phone strictly from the Job Card's linked Customer relationship
+function resolveJobCardCustomerPhone(jobCard) {
+  if (!jobCard) return '';
+  const cust = jobCard.customerId && typeof jobCard.customerId === 'object' ? jobCard.customerId : null;
+  if (cust) {
+    return String(cust.mobile || cust.phone || cust.contactNumber || '').trim();
+  }
+  return String(jobCard.customerDetails?.mobile || '').trim();
+}
+
 // 1. WhatsApp Customer 24-hour Session Status Handler
 async function handleWhatsappSession(req, res) {
   try {
@@ -782,31 +792,51 @@ async function handleWhatsappSession(req, res) {
       jobCard = await findJobCardByIdentifier(rawId, true);
     }
 
-    const rawPhone = req.query.phone || jobCard?.customerId?.mobile || jobCard?.customerId?.phone || jobCard?.customerDetails?.mobile;
+    const customerObj = jobCard?.customerId && typeof jobCard.customerId === 'object' ? jobCard.customerId : {};
+    const customerIdStr = customerObj._id ? String(customerObj._id) : (jobCard?.customerId ? String(jobCard.customerId) : null);
+    const customerName = customerObj.name || jobCard?.customerDetails?.name || 'Customer';
+    const rawPhone = jobCard ? resolveJobCardCustomerPhone(jobCard) : String(req.query.phone || '').trim();
+
+    const { validateCustomerContact, getCustomerSessionStatus, getPhotoTemplateStatus, verifyLiveSenderRegistration } = require('../services/whatsappService');
+    const token = process.env.META_WA_ACCESS_TOKEN;
+    if (token && !token.startsWith('test_') && typeof verifyLiveSenderRegistration === 'function') {
+      await verifyLiveSenderRegistration({ forceRefresh: req.query.refresh === 'true' });
+    }
+    const templateInfo = getPhotoTemplateStatus();
 
     if (!rawPhone) {
       return res.json({
         valid: false,
         active: false,
-        reason: 'Customer contact phone number is missing.'
+        missingPhone: true,
+        customerId: customerIdStr,
+        customerName,
+        templateInfo,
+        reason: `Customer (${customerName}) does not have a saved mobile number. Please update the customer profile first.`
       });
     }
 
-    const { validateCustomerContact, getCustomerSessionStatus, getPhotoTemplateStatus } = require('../services/whatsappService');
-    const contactCheck = validateCustomerContact(jobCard?.customerId || {}, rawPhone);
+    const contactCheck = validateCustomerContact(customerObj, rawPhone);
     if (!contactCheck.valid) {
       return res.json({
         valid: false,
         active: false,
-        reason: contactCheck.reason
+        missingPhone: true,
+        customerId: customerIdStr,
+        customerName,
+        templateInfo,
+        reason: contactCheck.reason || `Customer (${customerName}) does not have a valid WhatsApp mobile number.`
       });
     }
     const session = await getCustomerSessionStatus(contactCheck.phone);
-    const templateInfo = getPhotoTemplateStatus();
     return res.json({
       valid: true,
+      missingPhone: false,
       phone: contactCheck.phone,
+      displayPhone: `+${contactCheck.phone}`,
       maskedPhone: contactCheck.masked,
+      customerId: customerIdStr,
+      customerName,
       templateInfo,
       ...session
     });
@@ -823,7 +853,11 @@ async function handleWhatsappPhotosStatus(req, res) {
     if (rawId) {
       jobCard = await findJobCardByIdentifier(rawId, false);
     }
-    const { getPhotoTemplateStatus } = require('../services/whatsappService');
+    const { getPhotoTemplateStatus, verifyLiveSenderRegistration } = require('../services/whatsappService');
+    const token = process.env.META_WA_ACCESS_TOKEN;
+    if (token && !token.startsWith('test_') && typeof verifyLiveSenderRegistration === 'function') {
+      await verifyLiveSenderRegistration({ forceRefresh: false });
+    }
     const templateInfo = getPhotoTemplateStatus();
 
     if (!jobCard) {
@@ -999,20 +1033,57 @@ async function handleSendWhatsappPhotos(req, res) {
       return res.status(404).json({ error: 'Job Card not found.' });
     }
 
-    const customerRecord = jobCard.customerId || {};
+    const customerRecord = jobCard.customerId && typeof jobCard.customerId === 'object' ? jobCard.customerId : {};
     const vehicleRecord = jobCard.vehicleId || {};
-    const recipientPhone = req.body.phone || customerRecord.mobile || customerRecord.phone || jobCard.customerDetails?.mobile;
+    const customerIdStr = customerRecord._id ? String(customerRecord._id) : (jobCard.customerId ? String(jobCard.customerId) : null);
+    const savedCustomerPhone = resolveJobCardCustomerPhone(jobCard);
     const customerName = customerRecord.name || jobCard.customerDetails?.name || 'Valued Customer';
     const jobCardNumber = jobCard.jobCardNo || 'Job Card';
     const vehicleNumber = vehicleRecord.vehicleNumber || jobCard.vehicleDetails?.vehicleNumber || 'Vehicle';
 
-    // 1. Validate customer contact eligibility
-    const { validateCustomerContact, sendImageMessage, sendDocumentMessage, sendTemplateMessage, uploadMediaToMeta, getCustomerSessionStatus, getPhotoTemplateStatus } = require('../services/whatsappService');
-    const contactCheck = validateCustomerContact(customerRecord, recipientPhone);
+    // 1. Validate customer contact eligibility strictly from linked Customer relationship
+    const { validateCustomerContact, normalizePhoneNumber, sendImageMessage, sendDocumentMessage, sendTemplateMessage, uploadMediaToMeta, getCustomerSessionStatus, getPhotoTemplateStatus, ensureSenderRegistered } = require('../services/whatsappService');
+    if (!savedCustomerPhone) {
+      return res.status(400).json({
+        success: false,
+        missingCustomerPhone: true,
+        customerId: customerIdStr,
+        error: `Customer (${customerName}) does not have a saved mobile number. Please update the customer profile first.`
+      });
+    }
+
+    const contactCheck = validateCustomerContact(customerRecord, savedCustomerPhone);
     if (!contactCheck.valid) {
       return res.status(400).json({
-        error: contactCheck.reason || 'Customer contact number is missing, invalid, or customer has opted out of WhatsApp.'
+        success: false,
+        missingCustomerPhone: true,
+        customerId: customerIdStr,
+        error: contactCheck.reason || `Customer (${customerName}) contact number is invalid or customer has opted out of WhatsApp.`
       });
+    }
+
+    if (req.body.phone && String(req.body.phone).trim()) {
+      const normalizedProvided = normalizePhoneNumber(req.body.phone);
+      if (!normalizedProvided || normalizedProvided !== contactCheck.phone) {
+        return res.status(400).json({
+          success: false,
+          error: 'Provided phone number does not match the customer mobile number saved on this Job Card.'
+        });
+      }
+    }
+
+    // 1b. Do not send or queue WhatsApp messages until sender Cloud API registration is confirmed
+    if (typeof ensureSenderRegistered === 'function') {
+      try {
+        await ensureSenderRegistered();
+      } catch (regErr) {
+        return res.status(400).json({
+          success: false,
+          senderNotRegistered: true,
+          phoneConnection: regErr.phoneConnection || getPhotoTemplateStatus()?.phoneConnection || null,
+          error: regErr.message
+        });
+      }
     }
 
     // 2. Identify selected photos and verify every photo belongs to this Job Card (originals are never modified)
