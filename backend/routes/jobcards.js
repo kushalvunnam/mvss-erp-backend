@@ -1105,20 +1105,273 @@ async function handleSendWhatsappPhotos(req, res) {
 
     // 3. Verify customer 24-hour service window
     const sessionStatus = await getCustomerSessionStatus(contactCheck.phone);
+    const tmplInfoPrecheck = getPhotoTemplateStatus();
+    const docTmplPrecheck = tmplInfoPrecheck?.docPhotoTemplate;
     const isQueueRequested = action === 'send_template_and_queue';
+    const isDocTemplateRequested = action === 'send_doc_template';
     const isDirectTemplateRequested = action === 'send_direct';
     const deliveryMode = (req.body.deliveryMode === 'images' || action === 'send_images')
       ? 'images'
       : (isDirectTemplateRequested ? 'image_template' : 'pdf');
 
-    if (!sessionStatus.active && !isQueueRequested && !isDirectTemplateRequested) {
+    const shouldUseExpiredDocTemplate = !sessionStatus.active &&
+      deliveryMode === 'pdf' &&
+      !isDirectTemplateRequested &&
+      (isDocTemplateRequested || (isQueueRequested && Boolean(docTmplPrecheck?.approved) && req.body.preferReplyQueue !== true));
+
+    if (!sessionStatus.active && !isQueueRequested && !isDocTemplateRequested && !isDirectTemplateRequested) {
       console.warn(`[WhatsApp Photo Send] 24-hour session expired for ${contactCheck.masked}. Blocking free-form media message.`);
       return res.status(409).json({
         success: false,
         sessionExpired: true,
         sessionActive: false,
-        error: 'Customer WhatsApp session has expired. Please use the approved mvss_vehicle_photos_available template to re-engage the customer and queue the PDF.',
+        docTemplateApproved: Boolean(docTmplPrecheck?.approved),
+        error: docTmplPrecheck?.approved
+          ? 'Customer WhatsApp session has expired. Send using approved mvss_vehicle_photos_doc template.'
+          : 'Customer WhatsApp session has expired. Please use the approved mvss_vehicle_photos_available template to re-engage the customer and queue the PDF.',
         sessionDetails: sessionStatus
+      });
+    }
+
+    // 3a. Expired 24h window WITH approved DOCUMENT-header template (mvss_vehicle_photos_doc):
+    // Generates 1 combined PDF, uploads media to Meta, and delivers immediately without requiring customer reply.
+    if (shouldUseExpiredDocTemplate) {
+      if (!docTmplPrecheck || !docTmplPrecheck.approved) {
+        return res.status(400).json({
+          success: false,
+          docTemplatePending: true,
+          templateName: docTmplPrecheck?.templateName || 'mvss_vehicle_photos_doc',
+          templateStatus: docTmplPrecheck?.status || 'NOT_REGISTERED',
+          rejectedReason: docTmplPrecheck?.rejectedReason || null,
+          error: docTmplPrecheck?.reason || "Document-header photo template 'mvss_vehicle_photos_doc' is not yet approved on Meta WABA."
+        });
+      }
+
+      if (!jobCard.whatsappHistory) jobCard.whatsappHistory = [];
+
+      const duplicateDocEntry = jobCard.whatsappHistory.find(h => {
+        if (h.stage !== 'VEHICLE_PHOTOS' || h.deliveryMode !== 'pdf') return false;
+        if (h.recipientPhone !== contactCheck.phone || h.pdfSignature !== pdfSignature) return false;
+        if (!['sending', 'accepted', 'sent', 'delivered', 'read'].includes(h.status)) return false;
+        if (h.status === 'sending') return true;
+        const ts = h.sentAt || h.lastAttemptAt;
+        return ts ? (Date.now() - new Date(ts).getTime() < 2 * 60 * 1000) : false;
+      });
+
+      if (duplicateDocEntry && req.body.forceResend !== true) {
+        console.log(`[WhatsApp Photo Doc Template] Duplicate PDF send prevented for Job Card ${jobCardNumber} (${contactCheck.masked}). Existing messageId=${duplicateDocEntry.messageId}`);
+        return res.status(200).json({
+          success: true,
+          duplicatePrevented: true,
+          status: duplicateDocEntry.status,
+          trackingStatus: duplicateDocEntry.trackingStatus || 'SUBMITTED',
+          deliveryMode: 'pdf',
+          templateName: duplicateDocEntry.templateName || docTmplPrecheck.templateName,
+          messageId: duplicateDocEntry.messageId,
+          pdfFilename: duplicateDocEntry.pdfFilename,
+          pdfPageCount: duplicateDocEntry.pdfPageCount || selectedPhotos.length,
+          message: 'Duplicate PDF message prevented cleanly.',
+          whatsappHistory: jobCard.whatsappHistory
+        });
+      }
+
+      const now = new Date();
+      const expectedFilename = buildVehiclePhotoPdfFilename(jobCardNumber);
+      const initialItems = selectedPhotos.map((p, idx) => ({
+        photoId: String(p._id || p.publicId || `photo_${idx}`),
+        url: p.url,
+        photoType: p.photoType || 'Vehicle',
+        status: 'sending',
+        trackingStatus: 'PDF_GENERATED',
+        messageId: null,
+        caption: defaultCaption,
+        sentAt: now,
+        error: null
+      }));
+
+      jobCard.whatsappHistory.push({
+        messageId: `doc_tmpl_sending_${Date.now()}`,
+        messageIds: [],
+        stage: 'VEHICLE_PHOTOS',
+        deliveryMode: 'pdf',
+        pdfFilename: expectedFilename,
+        pdfPageCount: selectedPhotos.length,
+        pdfSignature,
+        jobCardNo: jobCardNumber,
+        vehicleNumber,
+        templateName: docTmplPrecheck.templateName,
+        templateStatus: 'submitted',
+        templateSubmittedAt: now,
+        photoUrls: selectedPhotos.map(p => p.url),
+        photoIds: selectedPhotos.map(p => String(p._id || p.publicId || p.url)),
+        photoCount: selectedPhotos.length,
+        items: initialItems,
+        recipientPhone: contactCheck.phone,
+        recipientName: customerName,
+        status: 'sending',
+        trackingStatus: 'PDF_GENERATED',
+        statusTimeline: [{ stage: 'PDF_GENERATED', at: now, details: `Preparing ${selectedPhotos.length}-page PDF` }],
+        sentAt: now,
+        lastAttemptAt: now,
+        caption: defaultCaption,
+        error: null,
+        sentBy: req.user ? req.user.name : 'Staff'
+      });
+      await jobCard.save();
+      pendingJobCardDoc = jobCard;
+      pendingHistoryIdx = jobCard.whatsappHistory.length - 1;
+
+      const pdfResult = await generateVehiclePhotosPdf({
+        jobCardNo: jobCardNumber,
+        vehicleNumber,
+        customerName,
+        photos: selectedPhotos,
+        serverBase,
+        mongoose,
+        downloadPhotoStream,
+        photoExists
+      });
+
+      const pdfFileId = await tryStorePdfInGridFs(pdfResult.buffer, pdfResult.filename);
+      const documentUrl = pdfFileId ? `${serverBase}/api/jobcards/photo/${pdfFileId}` : undefined;
+
+      const uploadRes = await uploadMediaToMeta({
+        buffer: pdfResult.buffer,
+        filename: pdfResult.filename,
+        mimeType: 'application/pdf'
+      });
+      if (!uploadRes?.success || !uploadRes?.mediaId) {
+        if (!documentUrl) {
+          throw new Error(`Meta media upload failed for document template: ${uploadRes?.error || 'No media ID returned'}`);
+        }
+      }
+
+      const headerDocumentParam = uploadRes?.mediaId
+        ? { id: uploadRes.mediaId, filename: pdfResult.filename }
+        : { link: documentUrl, filename: pdfResult.filename };
+
+      const bucket = Math.floor(Date.now() / 120000);
+      const docTmplKey = `wa_jc_photo_doc_${jobCard._id}_${pdfSignature}_${bucket}`;
+      const docSendRes = await sendTemplateMessage({
+        to: contactCheck.phone,
+        templateName: docTmplPrecheck.templateName,
+        languageCode: docTmplPrecheck.language || 'en',
+        components: [
+          {
+            type: 'header',
+            parameters: [
+              {
+                type: 'document',
+                document: headerDocumentParam
+              }
+            ]
+          },
+          {
+            type: 'body',
+            parameters: [
+              { type: 'text', text: customerName },
+              { type: 'text', text: vehicleNumber },
+              { type: 'text', text: jobCardNumber }
+            ]
+          }
+        ],
+        recipientName: customerName,
+        relatedEntity: jobCard._id,
+        onModel: 'JobCard',
+        idempotencyKey: docTmplKey
+      });
+
+      const entry = jobCard.whatsappHistory[pendingHistoryIdx];
+      entry.pdfFilename = pdfResult.filename;
+      entry.pdfFileId = pdfFileId;
+      entry.pdfPageCount = pdfResult.pageCount;
+      if (uploadRes?.mediaId) entry.mediaId = uploadRes.mediaId;
+
+      if (docSendRes && (docSendRes.alreadySent || docSendRes.status === 'duplicate_skipped' || docSendRes.status === 'in_flight_skipped')) {
+        entry.status = docSendRes.messageId ? 'accepted' : 'failed';
+        entry.trackingStatus = docSendRes.messageId ? 'SUBMITTED' : 'FAILED';
+        if (docSendRes.messageId) {
+          entry.messageId = docSendRes.messageId;
+          entry.messageIds = [docSendRes.messageId];
+          entry.templateMessageId = docSendRes.messageId;
+          entry.templateStatus = 'accepted';
+          entry.items.forEach(it => {
+            it.messageId = docSendRes.messageId;
+            it.status = 'accepted';
+            it.trackingStatus = 'SUBMITTED';
+          });
+        }
+        await jobCard.save();
+        pendingHistoryIdx = -1;
+        return res.status(200).json({
+          success: true,
+          duplicatePrevented: true,
+          status: entry.status,
+          trackingStatus: entry.trackingStatus,
+          deliveryMode: 'pdf',
+          templateName: docTmplPrecheck.templateName,
+          messageId: entry.messageId,
+          pdfFilename: pdfResult.filename,
+          pdfPageCount: pdfResult.pageCount,
+          message: 'Duplicate PDF document-template message prevented cleanly.',
+          whatsappHistory: jobCard.whatsappHistory
+        });
+      }
+
+      if (!docSendRes || !docSendRes.success || !docSendRes.messageId) {
+        throw new Error(docSendRes?.error || 'Meta API did not accept mvss_vehicle_photos_doc template message.');
+      }
+
+      const sentAt = new Date();
+      entry.messageId = docSendRes.messageId;
+      entry.messageIds = [docSendRes.messageId];
+      entry.templateMessageId = docSendRes.messageId;
+      entry.templateStatus = 'accepted';
+      entry.templateAcceptedAt = sentAt;
+      entry.status = 'accepted';
+      entry.trackingStatus = 'SUBMITTED';
+      entry.sentAt = sentAt;
+      entry.lastAttemptAt = sentAt;
+      entry.error = null;
+      entry.statusTimeline = [
+        { stage: 'PDF_GENERATED', at: now, details: `${pdfResult.filename} (${pdfResult.pageCount} page(s))` },
+        ...(uploadRes?.mediaId ? [{ stage: 'MEDIA_UPLOADED', at: sentAt, details: `mediaId=${uploadRes.mediaId}` }] : []),
+        { stage: 'SUBMITTED', at: sentAt, details: `template=${docTmplPrecheck.templateName}, wamid=${docSendRes.messageId}` }
+      ];
+      entry.items.forEach(it => {
+        it.messageId = docSendRes.messageId;
+        it.status = 'accepted';
+        it.trackingStatus = 'SUBMITTED';
+        it.sentAt = sentAt;
+        it.error = null;
+      });
+      await jobCard.save();
+      pendingHistoryIdx = -1;
+
+      await logAction(
+        req.user,
+        'JOBCARD_WHATSAPP_PHOTOS_SENT',
+        `Dispatched ${pdfResult.pageCount}-page Vehicle Photos PDF (${pdfResult.filename}) via approved document template ${docTmplPrecheck.templateName} for Job Card ${jobCardNumber} (${vehicleNumber}) to ${contactCheck.masked} (wamid: ${docSendRes.messageId})`,
+        req
+      );
+
+      return res.status(200).json({
+        success: true,
+        status: 'accepted',
+        trackingStatus: 'SUBMITTED',
+        deliveryMode: 'pdf',
+        templateName: docTmplPrecheck.templateName,
+        mediaId: uploadRes?.mediaId || null,
+        messageId: docSendRes.messageId,
+        pdfFilename: pdfResult.filename,
+        pdfPageCount: pdfResult.pageCount,
+        sessionActive: false,
+        message: 'Vehicle photos PDF submitted via approved document template. No customer reply needed; waiting for delivery confirmation.',
+        total: selectedPhotos.length,
+        acceptedCount: selectedPhotos.length,
+        failedCount: 0,
+        recipientPhone: contactCheck.masked,
+        whatsappHistory: jobCard.whatsappHistory
       });
     }
 
@@ -1228,6 +1481,7 @@ async function handleSendWhatsappPhotos(req, res) {
         url: p.url,
         photoType: p.photoType || 'Vehicle',
         status: 'waiting_customer_reply',
+        trackingStatus: 'QUEUED',
         messageId: null,
         caption: deliveryMode === 'pdf'
           ? defaultCaption
@@ -1263,6 +1517,11 @@ async function handleSendWhatsappPhotos(req, res) {
         recipientPhone: contactCheck.phone,
         recipientName: customerName,
         status: 'pending_session',
+        trackingStatus: 'QUEUED',
+        statusTimeline: [
+          { stage: 'PDF_GENERATED', at: now, details: `${queuedPdfFilename} (${queuedPdfPageCount} page(s))` },
+          { stage: 'QUEUED', at: now, details: `Awaiting customer reply to ${photoTemplateName}` }
+        ],
         sentAt: now,
         lastAttemptAt: now,
         caption: defaultCaption,
@@ -1511,13 +1770,21 @@ async function handleSendWhatsappPhotos(req, res) {
       const sentAt = new Date();
       entry.messageId = docSendRes.messageId;
       entry.messageIds = [docSendRes.messageId];
+      if (docSendRes.mediaId) entry.mediaId = docSendRes.mediaId;
       entry.status = 'accepted';
+      entry.trackingStatus = 'SUBMITTED';
+      entry.statusTimeline = [
+        { stage: 'PDF_GENERATED', at: now, details: `${pdfResult.filename} (${pdfResult.pageCount} page(s))` },
+        ...(docSendRes.mediaId ? [{ stage: 'MEDIA_UPLOADED', at: sentAt, details: `mediaId=${docSendRes.mediaId}` }] : []),
+        { stage: 'SUBMITTED', at: sentAt, details: `wamid=${docSendRes.messageId}` }
+      ];
       entry.sentAt = sentAt;
       entry.lastAttemptAt = sentAt;
       entry.error = null;
       entry.items.forEach(it => {
         it.messageId = docSendRes.messageId;
         it.status = 'accepted';
+        it.trackingStatus = 'SUBMITTED';
         it.sentAt = sentAt;
         it.error = null;
       });
@@ -1534,7 +1801,9 @@ async function handleSendWhatsappPhotos(req, res) {
       return res.status(200).json({
         success: true,
         status: 'accepted',
+        trackingStatus: 'SUBMITTED',
         deliveryMode: 'pdf',
+        mediaId: docSendRes.mediaId || null,
         messageId: docSendRes.messageId,
         pdfFilename: pdfResult.filename,
         pdfPageCount: pdfResult.pageCount,
@@ -1723,11 +1992,15 @@ async function handleSendWhatsappPhotos(req, res) {
       try {
         const failedEntry = pendingJobCardDoc.whatsappHistory[pendingHistoryIdx];
         failedEntry.status = 'failed';
+        failedEntry.trackingStatus = 'FAILED';
         failedEntry.failedAt = new Date();
         failedEntry.error = error.message || 'Failed to dispatch PDF on WhatsApp';
         failedEntry.errorMessage = failedEntry.error;
+        if (!Array.isArray(failedEntry.statusTimeline)) failedEntry.statusTimeline = [];
+        failedEntry.statusTimeline.push({ stage: 'FAILED', at: failedEntry.failedAt, details: failedEntry.error });
         failedEntry.items?.forEach(it => {
           it.status = 'failed';
+          it.trackingStatus = 'FAILED';
           it.failedAt = failedEntry.failedAt;
           it.error = failedEntry.error;
         });
@@ -2440,14 +2713,17 @@ router.post('/:id/advance-payments', auth, restrictTo('Super Admin', 'Admin', 'B
         const { sendTemplateMessage } = require('../services/whatsappService');
         
         const addedPaymentId = jobCard.advancePayments[jobCard.advancePayments.length - 1]?._id;
-        sendTemplateMessage({
+        const deterministicPayKey = addedPaymentId
+          ? `payment_received_${addedPaymentId}`
+          : `payment_received_${crypto.createHash('sha256').update(`${jobCard._id}|${numAmount}|${paymentDate || ''}|advance`).digest('hex').slice(0, 16)}`;
+        await sendTemplateMessage({
           to: customer.mobile || customer.phone,
           templateName: 'mvss_payment_received',
           components: [
             { type: 'body', parameters: [
               { type: 'text', text: customer.name },
               { type: 'text', text: vehicle ? vehicle.vehicleNumber : 'your vehicle' },
-              { type: 'text', text: invoice ? invoice.invoiceNo : 'N/A' },
+              { type: 'text', text: invoice ? invoice.invoiceNo : jobCard.jobCardNo },
               { type: 'text', text: String(numAmount) },
               { type: 'text', text: 'Advance' }
             ]}
@@ -2455,7 +2731,7 @@ router.post('/:id/advance-payments', auth, restrictTo('Super Admin', 'Admin', 'B
           recipientName: customer.name,
           relatedEntity: jobCard._id,
           onModel: 'JobCard',
-          idempotencyKey: `payment_received_${addedPaymentId || Date.now()}`
+          idempotencyKey: deterministicPayKey
         }).catch(err => console.error('[WhatsApp] Async advance payment error:', err.message || err));
       }
     } catch (waError) {
@@ -2591,14 +2867,17 @@ router.post('/:id/final-payments', auth, restrictTo('Super Admin', 'Admin', 'Bil
         const { sendTemplateMessage } = require('../services/whatsappService');
         
         const addedPaymentId = jobCard.finalPayments[jobCard.finalPayments.length - 1]?._id;
-        sendTemplateMessage({
+        const deterministicFinalKey = addedPaymentId
+          ? `payment_received_${addedPaymentId}`
+          : `payment_received_${crypto.createHash('sha256').update(`${jobCard._id}|${numAmount}|${paymentDate || ''}|final`).digest('hex').slice(0, 16)}`;
+        await sendTemplateMessage({
           to: customer.mobile || customer.phone,
           templateName: 'mvss_payment_received',
           components: [
             { type: 'body', parameters: [
               { type: 'text', text: customer.name },
               { type: 'text', text: vehicle ? vehicle.vehicleNumber : 'your vehicle' },
-              { type: 'text', text: invoice ? invoice.invoiceNo : 'N/A' },
+              { type: 'text', text: invoice ? invoice.invoiceNo : jobCard.jobCardNo },
               { type: 'text', text: String(numAmount) },
               { type: 'text', text: 'Final' }
             ]}
@@ -2606,7 +2885,7 @@ router.post('/:id/final-payments', auth, restrictTo('Super Admin', 'Admin', 'Bil
           recipientName: customer.name,
           relatedEntity: jobCard._id,
           onModel: 'JobCard',
-          idempotencyKey: `payment_received_${addedPaymentId || Date.now()}`
+          idempotencyKey: deterministicFinalKey
         }).catch(err => console.error('[WhatsApp] Async final payment error:', err.message || err));
       }
     } catch (waError) {

@@ -1346,7 +1346,9 @@ export default function Estimates({ token, user, setActiveTab }) {
                                 {est.whatsappHistory && est.whatsappHistory.length > 0 ? (
                                   <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
                                     {est.whatsappHistory.map((hist, hIdx) => {
-                                      const isSuccess = hist.status === 'sent' || hist.status === 'delivered' || hist.status === 'read';
+                                      const isDeliveryConfirmed = hist.status === 'delivered' || hist.status === 'read';
+                                      const isAcceptedByMeta = hist.status === 'sent' || hist.status === 'accepted';
+                                      const isSuccess = isDeliveryConfirmed || isAcceptedByMeta;
                                       let stageLabel = 'Stage 1: Ready';
                                       let stageBadgeBg = 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300 border-sky-300 dark:border-sky-800';
                                       if (hist.stage === 'STAGE_1_ESTIMATION_READY') {
@@ -1371,9 +1373,9 @@ export default function Estimates({ token, user, setActiveTab }) {
                                       } else if (hist.status === 'delivered') {
                                         statusBadgeStyle = 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800';
                                         statusLabel = 'DELIVERED';
-                                      } else if (hist.status === 'sent') {
+                                      } else if (hist.status === 'sent' || hist.status === 'accepted') {
                                         statusBadgeStyle = 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300 border-sky-300 dark:border-sky-800';
-                                        statusLabel = 'SENT';
+                                        statusLabel = 'SUBMITTED (AWAITING DELIVERY)';
                                       } else if (hist.status === 'pending_session') {
                                         statusBadgeStyle = 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 border-amber-300 dark:border-amber-800';
                                         statusLabel = 'PENDING 24H WINDOW';

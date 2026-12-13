@@ -95,6 +95,10 @@ const whatsappLogSchema = new mongoose.Schema({
     type: Array,
     default: []
   },
+  trackingStatus: {
+    type: String,
+    enum: ['PDF_GENERATED', 'MEDIA_UPLOADED', 'QUEUED', 'SUBMITTED', 'SENT', 'DELIVERED', 'READ', 'FAILED']
+  },
   idempotencyKey: { 
     type: String, 
     unique: true, 

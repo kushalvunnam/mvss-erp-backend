@@ -270,7 +270,7 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
 
   const pollPhotoDeliveryStatus = (attempt = 1) => {
     const targetId = jc?._id || jcId || jc?.jobCardNo;
-    if (!targetId || attempt > 24) {
+    if (!targetId || attempt > 40) {
       setIsPollingStatus(false);
       return;
     }
@@ -474,14 +474,19 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
       return;
     }
 
-    const sendAction = sessionInfo?.active === true ? 'send_pdf' : 'send_template_and_queue';
+    const isDocTemplateApproved = Boolean(templateStatusInfo?.docPhotoTemplate?.approved);
+    const sendAction = sessionInfo?.active === true
+      ? 'send_pdf'
+      : (isDocTemplateApproved ? 'send_doc_template' : 'send_template_and_queue');
     setIsSendingWhatsApp(true);
     setWhatsAppSendStatus({
       success: true,
       status: 'photos_submitted',
       message: sendAction === 'send_pdf'
-        ? 'Generating 1 combined PDF & sending to WhatsApp...'
-        : 'Generating 1 combined PDF, sending utility template & queueing PDF...'
+        ? 'Generating 1 combined PDF & uploading media to WhatsApp...'
+        : sendAction === 'send_doc_template'
+          ? 'Generating 1 combined PDF & sending approved document template (no reply needed)...'
+          : 'Generating 1 combined PDF, sending utility template & queueing PDF...'
     });
     setLiveDeliveryStatus('sending');
 
@@ -2692,10 +2697,23 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                         return p ? (p._id || p.publicId || p.url) : u;
                       });
 
+                  const trackingCode = hist.trackingStatus || (
+                    isRead ? 'READ' :
+                    isDelivered ? 'DELIVERED' :
+                    isSent ? 'SENT' :
+                    isAccepted ? 'SUBMITTED' :
+                    isPending ? 'QUEUED' :
+                    isSending ? 'PDF_GENERATED' :
+                    (isFailed || isPartial) ? 'FAILED' : 'SUBMITTED'
+                  );
+
                   return (
                     <div key={hIdx} className="p-3.5 bg-slate-50 dark:bg-slate-800/40 rounded-xl border border-slate-200 dark:border-slate-800 text-xs space-y-2.5">
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <div className="flex items-center gap-2 flex-wrap">
+                          <span className="px-2 py-0.5 rounded bg-slate-200/80 dark:bg-slate-700 text-slate-800 dark:text-slate-100 text-[9.5px] font-mono font-black uppercase">
+                            {trackingCode}
+                          </span>
                           {tmplLabel && (
                             <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase border ${tmplBadgeClass}`}>
                               {tmplLabel}
@@ -4522,7 +4540,19 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                 )}
 
                 {sessionInfo && !sessionInfo.active && (
-                  templateStatusInfo.approved ? (
+                  templateStatusInfo.docPhotoTemplate?.approved ? (
+                    <div className="p-3 rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 text-xs text-emerald-900 dark:text-emerald-200 space-y-1">
+                      <div className="font-extrabold flex items-center justify-between gap-2">
+                        <span>24h Customer Session Closed — Direct Document PDF Ready</span>
+                        <span className="px-2 py-0.5 rounded bg-emerald-200 dark:bg-emerald-900 text-emerald-900 dark:text-emerald-100 text-[10px] font-black uppercase">
+                          APPROVED
+                        </span>
+                      </div>
+                      <p className="text-[11px] opacity-90">
+                        Will send approved document template <code className="font-mono font-bold">{templateStatusInfo.docPhotoTemplate.templateName || 'mvss_vehicle_photos_doc'}</code> with the {selectedPhotoIds.size}-page PDF attached immediately (no customer reply required).
+                      </p>
+                    </div>
+                  ) : templateStatusInfo.approved ? (
                     <div className="p-3 rounded-2xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200 space-y-1">
                       <div className="font-extrabold flex items-center justify-between gap-2">
                         <span>24h Customer Session Expired — Queue PDF with Utility Template</span>
@@ -4582,9 +4612,20 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                       ? 'bg-orange-50 dark:bg-orange-950/30 border-orange-300 dark:border-orange-800 text-orange-700 dark:text-orange-300'
                       : 'bg-rose-50 dark:bg-rose-950/30 border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300'
               }`}>
-                <div className="flex items-center gap-2">
-                  {isPollingStatus && <Loader2 className="w-4 h-4 animate-spin text-sky-600" />}
-                  <span>{whatsAppSendStatus.message}</span>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    {isPollingStatus && <Loader2 className="w-4 h-4 animate-spin text-sky-600" />}
+                    <span>{whatsAppSendStatus.message}</span>
+                  </div>
+                  {!isPollingStatus && ['accepted', 'sent', 'pending_session', 'sending'].includes(liveDeliveryStatus) && (
+                    <button
+                      type="button"
+                      onClick={() => pollPhotoDeliveryStatus(1)}
+                      className="px-2.5 py-1 rounded-lg bg-white/80 dark:bg-slate-800 border border-current/30 text-[10px] font-black uppercase shrink-0 cursor-pointer hover:opacity-90"
+                    >
+                      Refresh Status
+                    </button>
+                  )}
                 </div>
                 {isPollingStatus && (
                   <p className="text-[10px] text-sky-600 dark:text-sky-400 mt-1 font-normal">
@@ -4622,20 +4663,24 @@ export default function JobCardDetails({ jcId, token, user, onBack, onCreateEsti
                   selectedPhotoIds.size === 0 ||
                   liveDeliveryStatus === 'delivered' ||
                   liveDeliveryStatus === 'read' ||
-                  (sessionInfo && !sessionInfo.active && templateStatusInfo && !templateStatusInfo.approved)
+                  (sessionInfo && !sessionInfo.active && !templateStatusInfo?.docPhotoTemplate?.approved && templateStatusInfo && !templateStatusInfo.approved)
                 }
                 className="flex items-center justify-center gap-2 px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 dark:disabled:bg-slate-800 text-white disabled:text-slate-500 rounded-xl text-xs font-black uppercase tracking-wider transition-all shadow-md hover:shadow-lg disabled:shadow-none cursor-pointer disabled:cursor-not-allowed"
               >
                 {isSendingWhatsApp ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>{sessionInfo?.active === false ? 'Queueing PDF...' : 'Sending PDF...'}</span>
+                    <span>
+                      {sessionInfo?.active === false && !templateStatusInfo?.docPhotoTemplate?.approved
+                        ? 'Queueing PDF...'
+                        : 'Sending PDF...'}
+                    </span>
                   </>
                 ) : (
                   <>
                     <Send className="w-4 h-4" />
                     <span>
-                      {sessionInfo?.active === false
+                      {sessionInfo?.active === false && !templateStatusInfo?.docPhotoTemplate?.approved
                         ? `Send Template & Queue PDF (${selectedPhotoIds.size})`
                         : `Send 1 PDF (${selectedPhotoIds.size} ${selectedPhotoIds.size === 1 ? 'Photo' : 'Photos'})`}
                     </span>

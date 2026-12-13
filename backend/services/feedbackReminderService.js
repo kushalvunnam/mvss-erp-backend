@@ -4,11 +4,13 @@ const JobCard = require('../models/JobCard');
 const Notification = require('../models/Notification');
 const { sendTemplateMessage, validateCustomerContact } = require('./whatsappService');
 
+const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
+
 /**
  * Schedule a feedback reminder after a Gate Pass is issued.
- * Default delay is 2 hours (can be customized for immediate test verification).
+ * Default delay is exactly 3 days (can be customized for immediate test verification).
  */
-const scheduleFeedbackReminder = async ({ gatePass, delayMs = 2 * 60 * 60 * 1000 }) => {
+const scheduleFeedbackReminder = async ({ gatePass, delayMs = THREE_DAYS_MS }) => {
   if (!gatePass || !gatePass._id) {
     throw new Error('Gate pass record is required to schedule feedback reminder.');
   }
@@ -79,7 +81,7 @@ const cancelFeedbackReminder = async (gatePassId, reason = 'Gate pass status cha
  * Process all pending feedback reminders that have reached their scheduled time.
  * Excludes cancelled or completed records and prevents duplicate dispatches.
  */
-const processPendingFeedbackReminders = async (customAxios = null) => {
+const processPendingFeedbackReminders = async (customAxios = undefined) => {
   const now = new Date();
   const pendingReminders = await FeedbackReminder.find({
     status: 'pending',
@@ -152,7 +154,7 @@ const processPendingFeedbackReminders = async (customAxios = null) => {
         relatedEntity: reminder.gatePassId,
         onModel: 'GatePass',
         idempotencyKey: reminder.idempotencyKey
-      }, customAxios);
+      }, customAxios || undefined);
 
       // 4. Mark reminder as sent
       reminder.status = 'sent';
@@ -344,6 +346,7 @@ const handleInboundFeedbackReply = async ({ fromPhone, messageText, messageId = 
 };
 
 module.exports = {
+  THREE_DAYS_MS,
   getFeedbackPrompt,
   parseCustomerFeedback,
   handleInboundFeedbackReply,

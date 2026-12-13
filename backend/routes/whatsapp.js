@@ -12,8 +12,9 @@ const { handleInboundEstimateReply } = require('../services/estimateApprovalServ
 if (process.env.META_WA_ACCESS_TOKEN && (process.env.META_WA_PHONE_NUMBER_ID || process.env.META_WA_BUSINESS_ACCOUNT_ID)) {
     setTimeout(async () => {
         try {
+            if (typeof syncMetaTemplates !== 'function') return;
             const audit = await syncMetaTemplates();
-            if (audit?.wabaVerification?.verified && audit?.webhookSubscription?.subscribed === false) {
+            if (audit?.wabaVerification?.verified && audit?.webhookSubscription?.subscribed === false && typeof subscribeWebhookApp === 'function') {
                 const subRes = await subscribeWebhookApp();
                 console.log('[WhatsApp] Startup WABA webhook auto-subscribe result:', JSON.stringify(subRes));
             }
@@ -121,31 +122,64 @@ router.post('/webhook', async (req, res) => {
                             // Update our log asynchronously
                             await WhatsAppLog.findOneAndUpdate({ messageId }, { $set: updatePayload });
 
-                            // Synchronize delivery status directly to Estimate.whatsappHistory
+                            // Synchronize delivery status directly to Estimate.whatsappHistory (all matching sub-entries)
                             try {
                                 const Estimate = require('../models/Estimate');
                                 const estUpdateFields = {
-                                    'whatsappHistory.$.status': statusString
+                                    'whatsappHistory.$[elem].status': statusString
                                 };
                                 if (statusString === 'delivered') {
-                                    estUpdateFields['whatsappHistory.$.deliveredAt'] = statusTimestamp;
+                                    estUpdateFields['whatsappHistory.$[elem].deliveredAt'] = statusTimestamp;
                                 } else if (statusString === 'read') {
-                                    estUpdateFields['whatsappHistory.$.readAt'] = statusTimestamp;
+                                    estUpdateFields['whatsappHistory.$[elem].deliveredAt'] = statusTimestamp;
+                                    estUpdateFields['whatsappHistory.$[elem].readAt'] = statusTimestamp;
                                 } else if (statusString === 'failed') {
                                     const errObj = status.errors?.[0];
                                     const errorText = errObj
                                         ? `[Code ${errObj.code}] ${errObj.title || 'Error'}: ${errObj.message || ''}${errObj.error_data?.details ? ` (${errObj.error_data.details})` : ''}`
                                         : 'Meta Delivery Failed';
-                                    estUpdateFields['whatsappHistory.$.error'] = errorText;
-                                    estUpdateFields['whatsappHistory.$.failedAt'] = statusTimestamp;
+                                    estUpdateFields['whatsappHistory.$[elem].error'] = errorText;
+                                    estUpdateFields['whatsappHistory.$[elem].failedAt'] = statusTimestamp;
                                 }
 
-                                const updateResult = await Estimate.updateMany(
-                                    { 'whatsappHistory.messageId': messageId },
-                                    { $set: estUpdateFields }
-                                );
-                                if (updateResult.modifiedCount > 0) {
-                                    console.log(`[WhatsApp Webhook] Synced status '${statusString}' for messageId ${messageId} to ${updateResult.modifiedCount} Estimate record(s)`);
+                                let modifiedCount = 0;
+                                try {
+                                    const updateResult = await Estimate.updateMany(
+                                        { 'whatsappHistory.messageId': messageId },
+                                        { $set: estUpdateFields },
+                                        { arrayFilters: [{ 'elem.messageId': messageId }] }
+                                    );
+                                    modifiedCount = updateResult?.modifiedCount || 0;
+                                } catch (arrayFilterErr) {
+                                    // Fallback for mocked/older stores without arrayFilters support
+                                    const matchedEsts = await Estimate.find({ 'whatsappHistory.messageId': messageId });
+                                    for (const estDoc of matchedEsts || []) {
+                                        let estChanged = false;
+                                        for (const histItem of estDoc.whatsappHistory || []) {
+                                            if (histItem.messageId === messageId) {
+                                                histItem.status = statusString;
+                                                if (statusString === 'delivered') histItem.deliveredAt = statusTimestamp;
+                                                else if (statusString === 'read') {
+                                                    histItem.deliveredAt = histItem.deliveredAt || statusTimestamp;
+                                                    histItem.readAt = statusTimestamp;
+                                                } else if (statusString === 'failed') {
+                                                    const errObj = status.errors?.[0];
+                                                    histItem.error = errObj
+                                                        ? `[Code ${errObj.code}] ${errObj.title || 'Error'}: ${errObj.message || ''}`
+                                                        : 'Meta Delivery Failed';
+                                                    histItem.failedAt = statusTimestamp;
+                                                }
+                                                estChanged = true;
+                                            }
+                                        }
+                                        if (estChanged && typeof estDoc.save === 'function') {
+                                            await estDoc.save();
+                                            modifiedCount++;
+                                        }
+                                    }
+                                }
+                                if (modifiedCount > 0) {
+                                    console.log(`[WhatsApp Webhook] Synced status '${statusString}' for messageId ${messageId} to ${modifiedCount} Estimate record(s)`);
                                 }
                             } catch (estSyncErr) {
                                 console.warn('[WhatsApp Webhook] Error syncing status to Estimate.whatsappHistory:', estSyncErr.message);
@@ -154,6 +188,15 @@ router.post('/webhook', async (req, res) => {
                             // Synchronize delivery status directly to JobCard.whatsappHistory and individual items
                             try {
                                 const JobCard = require('../models/JobCard');
+                                const mapToTrackingStatus = (st) => {
+                                    if (st === 'sent') return 'SENT';
+                                    if (st === 'delivered') return 'DELIVERED';
+                                    if (st === 'read') return 'READ';
+                                    if (st === 'failed') return 'FAILED';
+                                    if (st === 'accepted') return 'SUBMITTED';
+                                    return null;
+                                };
+                                const trackingUpdate = mapToTrackingStatus(statusString);
                                 const matchedJobCards = await JobCard.find({
                                     $or: [
                                         { 'whatsappHistory.items.messageId': messageId },
@@ -171,6 +214,7 @@ router.post('/webhook', async (req, res) => {
                                                 if (it.messageId && it.messageId === messageId) {
                                                     itemMatched = true;
                                                     it.status = statusString;
+                                                    if (trackingUpdate) it.trackingStatus = trackingUpdate;
                                                     if (statusString === 'sent') it.sentAt = it.sentAt || statusTimestamp;
                                                     else if (statusString === 'delivered') it.deliveredAt = statusTimestamp;
                                                     else if (statusString === 'read') it.readAt = statusTimestamp;
@@ -212,6 +256,7 @@ router.post('/webhook', async (req, res) => {
                                         if (isBatchPdfMatch && Array.isArray(h.items) && h.items.length > 0) {
                                             for (const it of h.items) {
                                                 it.status = statusString;
+                                                if (trackingUpdate) it.trackingStatus = trackingUpdate;
                                                 it.messageId = it.messageId || messageId;
                                                 if (statusString === 'sent') it.sentAt = it.sentAt || statusTimestamp;
                                                 else if (statusString === 'delivered') it.deliveredAt = it.deliveredAt || statusTimestamp;
@@ -240,23 +285,30 @@ router.post('/webhook', async (req, res) => {
 
                                                     if (allRead) {
                                                         h.status = 'read';
+                                                        h.trackingStatus = 'READ';
                                                         h.readAt = statusTimestamp;
                                                     } else if (allDelivered) {
                                                         h.status = 'delivered';
+                                                        h.trackingStatus = 'DELIVERED';
                                                         h.deliveredAt = statusTimestamp;
                                                     } else if (allFailed) {
                                                         h.status = 'failed';
+                                                        h.trackingStatus = 'FAILED';
                                                         h.failedAt = statusTimestamp;
                                                     } else if (anyFailed && anyDelivered) {
                                                         h.status = 'partial';
+                                                        h.trackingStatus = 'FAILED';
                                                     } else if (anyFailed && !anyPendingWebhook) {
                                                         h.status = 'partial';
+                                                        h.trackingStatus = 'FAILED';
                                                     } else if (h.status !== 'pending_session') {
                                                         h.status = anyPendingWebhook ? 'sent' : statusString;
+                                                        h.trackingStatus = trackingUpdate || 'SENT';
                                                     }
                                                 }
                                             } else if (h.status !== 'pending_session') {
                                                 h.status = statusString;
+                                                if (trackingUpdate) h.trackingStatus = trackingUpdate;
                                                 if (statusString === 'delivered') h.deliveredAt = statusTimestamp;
                                                 else if (statusString === 'read') h.readAt = statusTimestamp;
                                                 else if (statusString === 'failed') {
@@ -265,6 +317,12 @@ router.post('/webhook', async (req, res) => {
                                                     h.errorMessage = h.error;
                                                     h.metaErrorCode = String(errObj?.code || '');
                                                     h.failedAt = statusTimestamp;
+                                                }
+                                            }
+                                            if (h.trackingStatus && h.status !== 'pending_session') {
+                                                if (!Array.isArray(h.statusTimeline)) h.statusTimeline = [];
+                                                if (!h.statusTimeline.some(tl => tl.stage === h.trackingStatus)) {
+                                                    h.statusTimeline.push({ stage: h.trackingStatus, at: statusTimestamp, details: `Meta webhook status=${statusString}` });
                                                 }
                                             }
                                             h.lastAttemptAt = statusTimestamp;
@@ -415,11 +473,41 @@ router.post('/webhook', async (req, res) => {
                                     );
 
                                     if (matchingHist) {
+                                        const mongoose = require('mongoose');
+                                        const canAtomicEstLock = mongoose.isValidObjectId(est._id) &&
+                                            mongoose.isValidObjectId(matchingHist._id) &&
+                                            typeof Estimate.findOneAndUpdate === 'function';
+
+                                        if (canAtomicEstLock) {
+                                            const lockedEst = await Estimate.findOneAndUpdate(
+                                                {
+                                                    _id: est._id,
+                                                    whatsappHistory: {
+                                                        $elemMatch: {
+                                                            _id: matchingHist._id,
+                                                            status: 'pending_session'
+                                                        }
+                                                    }
+                                                },
+                                                { $set: { 'whatsappHistory.$.status': 'sending' } },
+                                                { new: true }
+                                            );
+                                            if (!lockedEst) {
+                                                console.log(`[WhatsApp Webhook] Queued Estimate PDF ${matchingHist._id} already locked by another worker. Skipping duplicate dispatch.`);
+                                                continue;
+                                            }
+                                        } else {
+                                            if (matchingHist.status !== 'pending_session') continue;
+                                            matchingHist.status = 'sending';
+                                            if (typeof est.save === 'function') await est.save();
+                                        }
+
                                         console.log(`[WhatsApp Webhook] Auto-delivering queued PDF for Estimate ${est.estimateNo} to ${fromPhone} (24h window active)`);
                                         const serverBase = process.env.PUBLIC_API_URL || process.env.API_BASE_URL || 'https://mvss-erp-backend.onrender.com';
                                         const pdfUrl = est.pdfUrl || `${serverBase}/api/estimates/public/customer-pdf/${est._id}.pdf`;
                                         const cleanEstNo = String(est.estimateNo || 'EST').replace(/[^a-zA-Z0-9_-]/g, '_');
                                         const docFilename = `Customer_Estimate_${cleanEstNo}.pdf`;
+                                        const estBatchKey = matchingHist._id || (matchingHist.sentAt ? new Date(matchingHist.sentAt).getTime() : 'queued');
 
                                         try {
                                             const docRes = await sendDocumentMessage({
@@ -430,17 +518,29 @@ router.post('/webhook', async (req, res) => {
                                                 recipientName: recipientName || 'Valued Customer',
                                                 relatedEntity: est._id,
                                                 onModel: 'Estimate',
-                                                idempotencyKey: `auto_doc_${est._id}_${Date.now()}`
+                                                idempotencyKey: `auto_doc_${est._id}_${estBatchKey}`
                                             });
 
                                             if (docRes?.messageId) {
-                                                matchingHist.status = 'sent';
-                                                matchingHist.messageId = docRes.messageId;
-                                                matchingHist.sentAt = new Date();
-                                                await est.save();
+                                                const freshEst = canAtomicEstLock ? await Estimate.findById(est._id) : est;
+                                                const targetHist = freshEst?.whatsappHistory?.find(h => String(h._id) === String(matchingHist._id)) || matchingHist;
+                                                targetHist.status = 'sent';
+                                                targetHist.messageId = docRes.messageId;
+                                                targetHist.sentAt = new Date();
+                                                await (freshEst || est).save();
                                                 console.log(`[WhatsApp Webhook] Queued Customer Estimate PDF delivered successfully: wamid=${docRes.messageId}`);
+                                            } else {
+                                                const freshEst = canAtomicEstLock ? await Estimate.findById(est._id) : est;
+                                                const targetHist = freshEst?.whatsappHistory?.find(h => String(h._id) === String(matchingHist._id)) || matchingHist;
+                                                targetHist.status = 'pending_session';
+                                                await (freshEst || est).save();
                                             }
                                         } catch (pdfSendErr) {
+                                            const freshEst = canAtomicEstLock ? await Estimate.findById(est._id) : est;
+                                            const targetHist = freshEst?.whatsappHistory?.find(h => String(h._id) === String(matchingHist._id)) || matchingHist;
+                                            targetHist.status = 'pending_session';
+                                            targetHist.error = pdfSendErr.message || String(pdfSendErr);
+                                            await (freshEst || est).save();
                                             console.warn(`[WhatsApp Webhook] Failed to deliver queued PDF for Estimate ${est.estimateNo}:`, pdfSendErr.message || pdfSendErr);
                                         }
                                     }
@@ -653,6 +753,14 @@ router.post('/webhook', async (req, res) => {
                                                     if (!['delivered', 'read'].includes(freshQueue.status)) {
                                                         freshQueue.status = allRead ? 'read' : (allDelivered ? 'delivered' : 'accepted');
                                                     }
+                                                    freshQueue.trackingStatus = allRead ? 'READ' : (allDelivered ? 'DELIVERED' : 'SUBMITTED');
+                                                    if (docRes.mediaId) freshQueue.mediaId = docRes.mediaId;
+                                                    if (!Array.isArray(freshQueue.statusTimeline)) freshQueue.statusTimeline = [];
+                                                    freshQueue.statusTimeline.push(
+                                                        { stage: 'PDF_GENERATED', at: sentAt, details: `${pdfFilename} (${totalPhotos} page(s))` },
+                                                        ...(docRes.mediaId ? [{ stage: 'MEDIA_UPLOADED', at: sentAt, details: `mediaId=${docRes.mediaId}` }] : []),
+                                                        { stage: freshQueue.trackingStatus, at: sentAt, details: `wamid=${docRes.messageId}` }
+                                                    );
 
                                                     await (freshJc || jc).save();
                                                     console.log(`[WhatsApp Webhook] Auto-delivered 1 PDF document (${pdfFilename}, ${totalPhotos} pages, wamid=${docRes.messageId}) for ${fromPhone} (Job Card ${jcNo}).`);
@@ -1111,21 +1219,77 @@ router.post('/logs/:id/retry', auth, restrictTo('Admin', 'Super Admin'), async (
             return res.status(400).json({ error: `Maximum retry attempts reached (${log.attempts || 1}/3)` });
         }
 
+        const { sendDocumentMessage, sendImageMessage, resolveTemplateSpec, TEMPLATE_CONFIG } = require('../services/whatsappService');
+
+        if (log.messageType === 'template' && log.templateName && !isAutomationEnabled(log.templateName)) {
+            return res.status(400).json({
+                success: false,
+                disabled: true,
+                error: `Automation '${log.templateName}' is disabled and cannot be retried.`
+            });
+        }
+
+        if (log.messageType === 'template') {
+            const spec = resolveTemplateSpec(log.templateName) || TEMPLATE_CONFIG[log.templateName];
+            const expectedParams = spec?.paramCount ?? 0;
+            const bodyComp = Array.isArray(log.components)
+                ? log.components.find(c => String(c?.type || '').toLowerCase() === 'body')
+                : null;
+            const actualParams = Array.isArray(bodyComp?.parameters) ? bodyComp.parameters.length : 0;
+            if (expectedParams > 0 && actualParams === 0) {
+                return res.status(400).json({
+                    success: false,
+                    missingComponents: true,
+                    error: `Cannot retry template '${log.templateName}': saved template parameter components are missing from this legacy log.`
+                });
+            }
+        }
+
         log.attempts = (log.attempts || 1) + 1;
         log.lastAttemptAt = new Date();
 
         try {
-            const retryKey = `retry_${log._id}_${Date.now()}`;
-            const result = await sendTemplateMessage({
-                to: log.recipientPhone,
-                templateName: log.templateName,
-                languageCode: log.language || 'en',
-                components: log.components || [],
-                recipientName: log.recipientName,
-                relatedEntity: log.relatedEntity,
-                onModel: log.onModel,
-                idempotencyKey: retryKey
-            });
+            const retryKey = `retry_${log._id}_attempt_${log.attempts}`;
+            let result;
+            if (log.messageType === 'document') {
+                if (!log.pdfUrl) {
+                    return res.status(400).json({ error: 'Cannot retry document log: missing documentUrl/pdfUrl.' });
+                }
+                result = await sendDocumentMessage({
+                    to: log.recipientPhone,
+                    documentUrl: log.pdfUrl,
+                    filename: log.metadata?.filename || 'MVSS_Document.pdf',
+                    caption: log.caption || '',
+                    recipientName: log.recipientName,
+                    relatedEntity: log.relatedEntity,
+                    onModel: log.onModel || 'JobCard',
+                    idempotencyKey: retryKey
+                });
+            } else if (log.messageType === 'image') {
+                if (!log.imageUrl) {
+                    return res.status(400).json({ error: 'Cannot retry image log: missing imageUrl.' });
+                }
+                result = await sendImageMessage({
+                    to: log.recipientPhone,
+                    imageUrl: log.imageUrl,
+                    caption: log.caption || '',
+                    recipientName: log.recipientName,
+                    relatedEntity: log.relatedEntity,
+                    onModel: log.onModel || 'JobCard',
+                    idempotencyKey: retryKey
+                });
+            } else {
+                result = await sendTemplateMessage({
+                    to: log.recipientPhone,
+                    templateName: log.templateName,
+                    languageCode: log.language || 'en',
+                    components: log.components || [],
+                    recipientName: log.recipientName,
+                    relatedEntity: log.relatedEntity,
+                    onModel: log.onModel,
+                    idempotencyKey: retryKey
+                });
+            }
 
             log.status = 'sent';
             log.messageId = result.messageId;
@@ -1180,6 +1344,29 @@ router.post('/setup-document-template', auth, restrictTo('Admin', 'Super Admin')
     } catch (err) {
         console.error('[WhatsApp] setup-document-template error:', err);
         return res.status(500).json({ error: err.message || 'Failed to setup document template' });
+    }
+});
+
+// Register / Setup Document-Header Vehicle Photos Template (mvss_vehicle_photos_doc) with Meta Graph API
+router.post('/setup-vehicle-photos-doc-template', auth, restrictTo('Admin', 'Super Admin'), async (req, res) => {
+    try {
+        const { createVehiclePhotosDocTemplate, syncMetaTemplates: syncFn } = require('../services/whatsappService');
+        const result = await createVehiclePhotosDocTemplate();
+        await syncFn();
+        if (result.success) {
+            return res.json({
+                success: true,
+                alreadyExists: Boolean(result.alreadyExists),
+                message: result.alreadyExists
+                    ? 'mvss_vehicle_photos_doc template is already registered on Meta WABA.'
+                    : 'mvss_vehicle_photos_doc template submitted to Meta for approval.',
+                result: result.data
+            });
+        }
+        return res.status(400).json({ success: false, error: result.error, details: result.details });
+    } catch (err) {
+        console.error('[WhatsApp] setup-vehicle-photos-doc-template error:', err);
+        return res.status(500).json({ error: err.message || 'Failed to setup vehicle photos document template' });
     }
 });
 

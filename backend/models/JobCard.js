@@ -291,6 +291,16 @@ const JobCardSchema = new mongoose.Schema({
       enum: ['accepted', 'pending_session', 'sending', 'sent', 'delivered', 'read', 'failed', 'partial', 'cancelled'], 
       default: 'accepted' 
     },
+    trackingStatus: {
+      type: String,
+      enum: ['PDF_GENERATED', 'MEDIA_UPLOADED', 'QUEUED', 'SUBMITTED', 'SENT', 'DELIVERED', 'READ', 'FAILED']
+    },
+    mediaId: { type: String },
+    statusTimeline: [{
+      stage: { type: String },
+      at: { type: Date, default: Date.now },
+      details: { type: String }
+    }],
     items: [{
       photoId: { type: String },
       url: { type: String },
@@ -299,6 +309,10 @@ const JobCardSchema = new mongoose.Schema({
         type: String,
         enum: ['queued', 'waiting_customer_reply', 'sending', 'sent', 'accepted', 'delivered', 'read', 'failed'],
         default: 'queued'
+      },
+      trackingStatus: {
+        type: String,
+        enum: ['PDF_GENERATED', 'MEDIA_UPLOADED', 'QUEUED', 'SUBMITTED', 'SENT', 'DELIVERED', 'READ', 'FAILED']
       },
       messageId: { type: String },
       caption: { type: String },

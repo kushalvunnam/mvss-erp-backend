@@ -9,6 +9,7 @@ const OFFICIAL_WABA_ID = '1185500474138946';
 const OFFICIAL_SENDER_PHONE = '919177177509';
 
 let resolvedVerifiedWabaId = null;
+let hasCompletedLiveMetaSync = false;
 let phoneConnectionState = {
     checked: false,
     connected: null,
@@ -255,7 +256,7 @@ const getCustomerSessionStatus = async (phone) => {
     }
 };
 
-// Static fallback baseline configuration matching Meta WABA 2021254895254703
+// Static fallback baseline configuration matching Meta WABA 1185500474138946
 const TEMPLATE_CONFIG = {
     'mvss_welcome_customer': { lang: 'en', paramCount: 2 },
     'mvss_job_card_created': { lang: 'en', paramCount: 4 },
@@ -284,6 +285,7 @@ const TEMPLATE_CONFIG = {
     'mvss_customer_followup': { lang: 'en', paramCount: 1 },
     'mvss_service_support': { lang: 'en', paramCount: 3 },
     'mvss_vehicle_photos_available': { lang: 'en', paramCount: 3, category: 'UTILITY' },
+    'mvss_vehicle_photos_doc': { lang: 'en', paramCount: 3, headerFormat: 'DOCUMENT', category: 'UTILITY' },
     'mvss_vehicle_photos': { lang: 'en', paramCount: 3, category: 'UTILITY' }
 };
 
@@ -318,7 +320,8 @@ const getHumanAutomationName = (name) => {
         'mvss_booking_confirmation': 'Service Booking Confirmation',
         'service_booking_confirmation': 'Booking Confirmation (Short)',
         'mvss_vehicle_photos_available': 'Vehicle Photos Available',
-        'mvss_vehicle_photos': 'Vehicle Photos Attachment',
+        'mvss_vehicle_photos_doc': 'Vehicle Photos PDF Document',
+        'mvss_vehicle_photos': 'Vehicle Photos Attachment (Legacy)',
         'mvss_service_remainder': 'Service Due Reminder',
         'mvss_customer_followup': 'Customer Follow-up Check',
         'mvss_service_support': 'Customer Service Support',
@@ -436,6 +439,9 @@ const CANONICAL_TEMPLATES = {
         paramCount: 5,
         variableMapping: ['Customer Name', 'Vehicle Number', 'Estimate Number', 'Job Card Number', 'Estimated Amount'],
         automationKey: 'estimate_created',
+        triggerWired: false,
+        triggerMode: 'superseded',
+        triggerNote: 'Superseded by mvss_customer_estimate_doc (Stage 1 PDF); preserved for history checks and fallback compatibility.',
         components: [
             {
                 type: 'BODY',
@@ -654,6 +660,34 @@ const CANONICAL_TEMPLATES = {
             }
         ]
     },
+    'mvss_vehicle_photos_doc': {
+        name: 'mvss_vehicle_photos_doc',
+        category: 'UTILITY',
+        language: 'en',
+        paramCount: 3,
+        headerFormat: 'DOCUMENT',
+        footerText: 'MVSS Automobiles',
+        variableMapping: ['Customer Name', 'Vehicle Number', 'Job Card Number'],
+        automationKey: 'vehicle_photos',
+        triggerWired: true,
+        triggerMode: 'user_action',
+        triggerNote: 'Dispatched from Job Card Share Photos modal when 24h window is closed and approved.',
+        components: [
+            {
+                type: 'HEADER',
+                format: 'DOCUMENT'
+            },
+            {
+                type: 'BODY',
+                text: 'Dear {{1}},\n\nYour vehicle photos are attached to this message.\n\nVehicle Number: {{2}}\nJob Card Number: {{3}}\n\nThank you,\nMVSS Automobiles',
+                example: { body_text: [['Valued Customer', 'TS09EA1234', 'MVSS/JC/26-27/053']] }
+            },
+            {
+                type: 'FOOTER',
+                text: 'MVSS Automobiles'
+            }
+        ]
+    },
     'mvss_vehicle_photos': {
         name: 'mvss_vehicle_photos',
         category: 'UTILITY',
@@ -661,6 +695,9 @@ const CANONICAL_TEMPLATES = {
         paramCount: 3,
         variableMapping: ['Customer Name', 'Vehicle Number', 'Job Card Number'],
         automationKey: 'vehicle_photos',
+        triggerWired: false,
+        triggerMode: 'superseded',
+        triggerNote: 'Superseded by mvss_vehicle_photos_doc and reply-gated mvss_vehicle_photos_available.',
         components: [
             {
                 type: 'BODY',
@@ -696,6 +733,9 @@ const CANONICAL_TEMPLATES = {
         paramCount: 4,
         variableMapping: ['Customer Name', 'Vehicle Number', 'Due Date', 'Recommended Service'],
         automationKey: 'service_remainder',
+        triggerWired: false,
+        triggerMode: 'manual_only',
+        triggerNote: 'Approved utility reminder without scheduled cron; preserves manual/API dispatch behavior.',
         components: [
             {
                 type: 'BODY',
@@ -711,6 +751,9 @@ const CANONICAL_TEMPLATES = {
         paramCount: 1,
         variableMapping: ['Customer Name'],
         automationKey: 'customer_followup',
+        triggerWired: false,
+        triggerMode: 'manual_only',
+        triggerNote: 'Approved follow-up template without automatic cron; feedback uses mvss_feedback_request after 3 days.',
         components: [
             {
                 type: 'BODY',
@@ -726,6 +769,9 @@ const CANONICAL_TEMPLATES = {
         paramCount: 3,
         variableMapping: ['Customer Name', 'Vehicle Number', 'Job Card Number'],
         automationKey: 'service_support',
+        triggerWired: false,
+        triggerMode: 'superseded',
+        triggerNote: 'Legacy support prompt; Job Card photo workflow uses mvss_vehicle_photos_doc / mvss_vehicle_photos_available.',
         components: [
             {
                 type: 'BODY',
@@ -839,6 +885,7 @@ const getAutomationKey = (name) => {
     if (clean === 'service_delay') return 'service_delay';
     if (clean === 'insurance_claim_update' || clean === 'insurance_claim') return 'insurance_claim';
     if (clean === 'booking_confirmation' || clean === 'service_booking_confirmation') return 'booking_confirmation';
+    if (clean === 'vehicle_photos_doc' || clean === 'vehicle_photos_available' || clean === 'vehicle_photo_direct' || clean === 'vehicle_photos') return 'vehicle_photos';
     if (clean.includes('estimate')) return clean.includes('approved') ? 'estimate_approved' : 'estimate_created';
     return clean;
 };
@@ -934,13 +981,12 @@ const resolveTemplateSpec = (requestedName) => {
                        TEMPLATE_CONFIG[`mvss_${requestedName}`];
 
     if (canonical || staticSpec) {
-        // If dynamic sync has run at least once (dynamicTemplateMap or pendingTemplateMap has entries),
-        // any template not found in Meta is NOT_REGISTERED
-        const hasLiveSyncRun = (dynamicTemplateMap.size > 0 || pendingTemplateMap.size > 0 || rejectedTemplateMap.size > 0);
+        // Only mark missing templates NOT_REGISTERED when live Meta template sync has actually completed.
+        // Before live sync completes, resolve using the static baseline as CONFIG_FALLBACK.
         return {
             name: canonical?.name || requestedName,
             language: canonical?.language || staticSpec?.lang || 'en',
-            status: hasLiveSyncRun ? 'NOT_REGISTERED' : (staticSpec?.status || 'APPROVED'),
+            status: hasCompletedLiveMetaSync ? 'NOT_REGISTERED' : 'CONFIG_FALLBACK',
             paramCount: canonical?.paramCount ?? staticSpec?.paramCount ?? 0,
             headerFormat: canonical?.headerFormat || staticSpec?.headerFormat || null,
             variableMapping: canonical?.variableMapping || []
@@ -960,6 +1006,7 @@ const getSenderConnectionStatus = () => ({ ...phoneConnectionState });
  * (requires BOTH status === 'CONNECTED', platform_type === 'CLOUD_API', and verified code status).
  */
 const verifyLiveSenderRegistration = async ({ forceRefresh = false } = {}, customAxios = axios) => {
+    const httpClient = customAxios || axios;
     const token = process.env.META_WA_ACCESS_TOKEN;
     const phoneNumberId = getEffectivePhoneNumberId();
     if (!token || !phoneNumberId) {
@@ -981,7 +1028,7 @@ const verifyLiveSenderRegistration = async ({ forceRefresh = false } = {}, custo
     }
 
     try {
-        const phoneRes = await customAxios.get(
+        const phoneRes = await httpClient.get(
             `${GRAPH_API_BASE_URL}/${phoneNumberId}?fields=id,display_phone_number,verified_name,code_verification_status,quality_rating,status,account_mode,platform_type,throughput`,
             { headers: { 'Authorization': `Bearer ${token}` }, timeout: 10000 }
         );
@@ -1033,6 +1080,7 @@ const verifyLiveSenderRegistration = async ({ forceRefresh = false } = {}, custo
  * Refuses outbound sends when registration is missing/disconnected rather than triggering #133010 failures.
  */
 const ensureSenderRegistered = async (customAxios = axios) => {
+    customAxios = customAxios || axios;
     const token = process.env.META_WA_ACCESS_TOKEN;
     if (token && token.startsWith('test_')) {
         if (phoneConnectionState.checked && phoneConnectionState.connected === false) {
@@ -1128,11 +1176,21 @@ const registerPhoneWithPin = async ({ pin }, customAxios = axios) => {
 
 /**
  * Verifies Meta webhook X-Hub-Signature-256 HMAC signature using META_WA_APP_SECRET.
+ * Production / strict mode refuses requests when META_WA_APP_SECRET is unconfigured.
  */
 const verifyWebhookSignature = (rawBody, signatureHeader) => {
     const appSecret = process.env.META_WA_APP_SECRET;
+    const strictRequired = process.env.NODE_ENV === 'production' || process.env.WA_REQUIRE_WEBHOOK_SIGNATURE === 'true';
     if (!appSecret) {
-        return { verified: true, skipped: true, reason: 'META_WA_APP_SECRET not configured' };
+        if (strictRequired) {
+            return {
+                verified: false,
+                skipped: false,
+                misconfigured: true,
+                reason: 'META_WA_APP_SECRET is not configured in production environment.'
+            };
+        }
+        return { verified: true, skipped: true, reason: 'META_WA_APP_SECRET not configured (non-production)' };
     }
     if (!signatureHeader || !rawBody) {
         return { verified: false, skipped: false, reason: 'Missing X-Hub-Signature-256 header or raw body' };
@@ -1156,8 +1214,11 @@ const verifyWebhookSignature = (rawBody, signatureHeader) => {
  */
 const buildTemplateStatusSummary = (templateName) => {
     const spec = resolveTemplateSpec(templateName);
-    const hasLiveSyncRun = (dynamicTemplateMap.size > 0 || pendingTemplateMap.size > 0 || rejectedTemplateMap.size > 0);
-    const status = spec?.status ? String(spec.status).toUpperCase() : (hasLiveSyncRun ? 'NOT_REGISTERED' : 'UNVERIFIED');
+    const hasLiveSyncRun = (hasCompletedLiveMetaSync || dynamicTemplateMap.size > 0 || pendingTemplateMap.size > 0 || rejectedTemplateMap.size > 0);
+    const rawStatus = spec?.status ? String(spec.status).toUpperCase() : '';
+    const status = (rawStatus && rawStatus !== 'CONFIG_FALLBACK')
+        ? rawStatus
+        : (hasLiveSyncRun ? 'NOT_REGISTERED' : 'UNVERIFIED');
     const isApproved = status === 'APPROVED';
     const wabaId = getEffectiveWabaId();
     const phoneDisconnected = phoneConnectionState.checked &&
@@ -1198,12 +1259,15 @@ const buildTemplateStatusSummary = (templateName) => {
  */
 const getPhotoTemplateStatus = () => {
     const photoTemplateName = process.env.META_WA_PHOTO_TEMPLATE || 'mvss_vehicle_photos_available';
+    const docPhotoTemplateName = process.env.META_WA_PHOTO_DOC_TEMPLATE || 'mvss_vehicle_photos_doc';
     const directPhotoTemplateName = process.env.META_WA_DIRECT_PHOTO_TEMPLATE || 'mvss_vehicle_photo_direct';
     const baseSummary = buildTemplateStatusSummary(photoTemplateName);
+    const docSummary = buildTemplateStatusSummary(docPhotoTemplateName);
     const directSummary = buildTemplateStatusSummary(directPhotoTemplateName);
 
     return {
         ...baseSummary,
+        docPhotoTemplate: docSummary,
         directPhotoTemplate: directSummary,
         wabaId: getEffectiveWabaId(),
         phoneNumberId: getEffectivePhoneNumberId(),
@@ -1395,6 +1459,7 @@ const discoverAccessibleWabas = async (customAxios, token, configuredBusinessOrW
  * and gracefully falls back to static baseline if discovery cannot complete.
  */
 const syncMetaTemplates = async (customAxios = axios) => {
+    customAxios = customAxios || axios;
     const token = process.env.META_WA_ACCESS_TOKEN;
     const configuredWabaId = getEffectiveWabaId();
     const phoneNumberId = getEffectivePhoneNumberId();
@@ -1698,7 +1763,9 @@ const syncMetaTemplates = async (customAxios = axios) => {
                 console.log(`  - Meta Template -> Name: ${t.name} | Lang: ${t.language} | Status: ${t.status} | Category: ${t.category} | Params: ${paramCount}${t.rejected_reason ? ` | Rejection: ${t.rejected_reason}` : ''}`);
             });
 
+            hasCompletedLiveMetaSync = true;
             auditReport.templatesAudit.success = true;
+            auditReport.templatesAudit.count = metaTemplates.length;
             auditReport.templatesAudit.totalCount = metaTemplates.length;
             auditReport.templatesAudit.approvedCount = dynamicTemplateMap.size;
             auditReport.templatesAudit.pendingCount = pendingTemplateMap.size;
@@ -1727,6 +1794,7 @@ const syncMetaTemplates = async (customAxios = axios) => {
                 const metaStatus = isApproved ? 'APPROVED' : (isPending ? 'Pending Approval' : (isRejected ? 'Rejected' : 'Not Registered in WABA'));
                 const autoKey = spec.automationKey || getAutomationKey(name);
                 const isEnabled = spec.disabled ? false : isAutomationEnabled(name);
+                const triggerWired = spec.triggerWired !== false;
 
                 return {
                     automationName: getHumanAutomationName(name),
@@ -1739,8 +1807,11 @@ const syncMetaTemplates = async (customAxios = axios) => {
                     senderNumber: OFFICIAL_SENDER_PHONE,
                     senderDisplayPhone: '+91 91771 77509',
                     automationEnabled: isEnabled,
+                    triggerWired,
+                    triggerMode: spec.triggerMode || (spec.disabled ? 'disabled' : 'automated'),
+                    triggerNote: spec.triggerNote || null,
                     rejectedReason: resolved?.rejectedReason || null,
-                    readyForCustomerDispatch: isEnabled && isApproved
+                    readyForCustomerDispatch: isEnabled && isApproved && triggerWired
                 };
             });
 
@@ -1808,6 +1879,7 @@ const sendTemplateMessage = async ({
     onModel,
     idempotencyKey
 }, customAxios = axios) => {
+    customAxios = customAxios || axios;
     // Masked recipient for privacy-safe diagnostic logging
     const maskedTo = to ? to.substring(0, 3) + '****' + to.slice(-3) : 'unknown';
     let finalTemplateName = templateName;
@@ -1946,7 +2018,8 @@ const sendTemplateMessage = async ({
                             lastAttemptAt: new Date(),
                             status: 'pending',
                             errorMessage: null,
-                            metaErrorCode: null
+                            metaErrorCode: null,
+                            ...(Array.isArray(components) && components.length > 0 ? { components } : {})
                         },
                         $inc: { attempts: 1 }
                     },
@@ -2076,6 +2149,7 @@ const uploadMediaToMeta = async ({
     filename = 'Customer_Estimate.pdf',
     mimeType = 'application/pdf'
 }, customAxios = axios) => {
+    customAxios = customAxios || axios;
     try {
         const token = process.env.META_WA_ACCESS_TOKEN;
         const phoneNumberId = getEffectivePhoneNumberId();
@@ -2095,7 +2169,7 @@ const uploadMediaToMeta = async ({
         formData.append('messaging_product', 'whatsapp');
 
         let mediaId = null;
-        if (typeof fetch === 'function') {
+        if (customAxios === axios && typeof fetch === 'function') {
             const res = await fetch(`${GRAPH_API_BASE_URL}/${phoneNumberId}/media`, {
                 method: 'POST',
                 headers: {
@@ -2148,6 +2222,7 @@ const sendDocumentMessage = async ({
     onModel = 'Estimate',
     idempotencyKey
 }, customAxios = axios) => {
+    customAxios = customAxios || axios;
     const maskedTo = to ? to.substring(0, 3) + '****' + to.slice(-3) : 'unknown';
 
     try {
@@ -2240,6 +2315,7 @@ const sendDocumentMessage = async ({
         const documentPayload = {
             filename: filename || 'Customer_Estimate.pdf'
         };
+        let uploadedMediaId = null;
 
         if (caption) {
             documentPayload.caption = String(caption);
@@ -2253,6 +2329,7 @@ const sendDocumentMessage = async ({
                 mimeType: 'application/pdf'
             }, customAxios);
             if (uploadRes.success && uploadRes.mediaId) {
+                uploadedMediaId = uploadRes.mediaId;
                 documentPayload.id = uploadRes.mediaId;
             }
         }
@@ -2294,6 +2371,10 @@ const sendDocumentMessage = async ({
                             messageId,
                             pdfUrl: documentUrl || '',
                             caption: caption || '',
+                            metadata: {
+                                filename: filename || 'Customer_Estimate.pdf',
+                                mediaId: uploadedMediaId || undefined
+                            },
                             lastAttemptAt: new Date()
                         }
                     },
@@ -2305,7 +2386,7 @@ const sendDocumentMessage = async ({
         }
 
         console.log(`[WhatsApp] Successfully sent document to ${maskedTo} | Version: ${GRAPH_API_VERSION} | HTTP: ${httpStatus} | wamid: ${messageId}`);
-        return { success: true, messageId, data: response.data, pdfUrl: documentUrl };
+        return { success: true, messageId, mediaId: uploadedMediaId, data: response.data, pdfUrl: documentUrl };
 
     } catch (error) {
         const errDetails = getMetaErrorDetails(error);
@@ -2370,6 +2451,7 @@ const sendImageMessage = async ({
     onModel = 'JobCard',
     idempotencyKey
 }, customAxios = axios) => {
+    customAxios = customAxios || axios;
     const maskedTo = to ? to.substring(0, 3) + '****' + to.slice(-3) : 'unknown';
 
     try {
@@ -2693,6 +2775,87 @@ const createDocumentTemplate = async (customAxios = axios) => {
 };
 
 /**
+ * Create/register the Document-Header Vehicle Photos Utility Template (mvss_vehicle_photos_doc)
+ * Enables immediate single-PDF delivery even outside the 24-hour customer service window.
+ */
+const createVehiclePhotosDocTemplate = async (customAxios = axios) => {
+    customAxios = customAxios || axios;
+    const token = process.env.META_WA_ACCESS_TOKEN;
+    const wabaId = getEffectiveWabaId();
+    if (!token || !wabaId) {
+        return { success: false, error: 'Meta credentials missing (META_WA_ACCESS_TOKEN or META_WA_BUSINESS_ACCOUNT_ID)' };
+    }
+
+    try {
+        // Avoid duplicate submission if already registered in WABA
+        const existingRes = await customAxios.get(
+            `${GRAPH_API_BASE_URL}/${wabaId}/message_templates?name=mvss_vehicle_photos_doc&fields=name,status,language,category`,
+            { headers: { 'Authorization': `Bearer ${token}` } }
+        ).catch(() => null);
+        const existingMatch = (existingRes?.data?.data || []).find(t => t.name === 'mvss_vehicle_photos_doc');
+        if (existingMatch) {
+            return {
+                success: true,
+                alreadyExists: true,
+                data: existingMatch
+            };
+        }
+
+        const samplePdfContent = '%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\nxref\n0 4\n0000000000 65535 f \n0000000010 00000 n \n0000000060 00000 n \n0000000117 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF';
+        const samplePdf = Buffer.from(samplePdfContent, 'utf-8');
+
+        let headerHandle = null;
+        try {
+            headerHandle = await uploadSampleMediaHandle({
+                buffer: samplePdf,
+                fileType: 'application/pdf',
+                fileName: 'MVSS_JC_053_Vehicle_Photos.pdf',
+                token
+            }, customAxios);
+        } catch (handleErr) {
+            console.warn('[WhatsApp] Vehicle photos doc template resumable upload note:', handleErr.response?.data || handleErr.message);
+        }
+
+        const headerComponent = {
+            type: 'HEADER',
+            format: 'DOCUMENT'
+        };
+        if (headerHandle) {
+            headerComponent.example = { header_handle: [headerHandle] };
+        }
+
+        const spec = CANONICAL_TEMPLATES.mvss_vehicle_photos_doc;
+        const payload = {
+            name: spec.name,
+            category: 'UTILITY',
+            language: 'en',
+            components: [
+                headerComponent,
+                spec.components[1],
+                spec.components[2]
+            ]
+        };
+
+        const response = await customAxios.post(
+            `${GRAPH_API_BASE_URL}/${wabaId}/message_templates`,
+            payload,
+            {
+                headers: {
+                    'Authorization': `Bearer ${token}`,
+                    'Content-Type': 'application/json'
+                }
+            }
+        );
+        console.log('[WhatsApp] Vehicle photos DOCUMENT-header template submission response:', response.data);
+        return { success: true, data: response.data };
+    } catch (err) {
+        const details = getMetaErrorDetails(err);
+        console.warn('[WhatsApp] Vehicle photos doc template registration note:', details.formatted);
+        return { success: false, error: details.formatted, details };
+    }
+};
+
+/**
  * Create/register the Direct Image-Header Vehicle Photo Utility Template (no customer reply required)
  */
 const createDirectPhotoTemplate = async (customAxios = axios) => {
@@ -2811,6 +2974,24 @@ const registerMissingTemplates = async (customAxios = axios) => {
                     });
                 } else {
                     summary.failed.push({ name, error: imgTplRes.error });
+                }
+                continue;
+            }
+            if (tmpl.headerFormat === 'DOCUMENT' && name === 'mvss_vehicle_photos_doc') {
+                const photoDocRes = await createVehiclePhotosDocTemplate(customAxios);
+                if (photoDocRes.success) {
+                    if (photoDocRes.alreadyExists) {
+                        summary.alreadyExisting.push(name);
+                    } else {
+                        summary.newlySubmitted.push({
+                            name,
+                            id: photoDocRes.data?.id,
+                            status: photoDocRes.data?.status || 'PENDING',
+                            category: photoDocRes.data?.category || 'UTILITY'
+                        });
+                    }
+                } else {
+                    summary.failed.push({ name, error: photoDocRes.error });
                 }
                 continue;
             }
@@ -2936,6 +3117,7 @@ module.exports = {
     syncMetaTemplates,
     subscribeWebhookApp,
     createDocumentTemplate,
+    createVehiclePhotosDocTemplate,
     createDirectPhotoTemplate,
     registerMissingTemplates,
     getMetaErrorDetails,
