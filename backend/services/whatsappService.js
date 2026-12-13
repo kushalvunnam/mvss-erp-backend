@@ -2008,7 +2008,7 @@ const sendTemplateMessage = async ({
                             messageType: 'template',
                             direction: 'outbound',
                             language: initialLanguage,
-                            components: components || [],
+                            ...(Array.isArray(components) && components.length > 0 ? {} : { components: [] }),
                             relatedEntity,
                             onModel,
                             idempotencyKey,
@@ -2110,7 +2110,8 @@ const sendTemplateMessage = async ({
                             status: 'failed',
                             errorMessage: errDetails.formatted,
                             metaErrorCode: String(errDetails.code || ''),
-                            lastAttemptAt: new Date()
+                            lastAttemptAt: new Date(),
+                            ...(Array.isArray(components) && components.length > 0 ? { components } : {})
                         },
                         $setOnInsert: {
                             recipientName,
@@ -2119,7 +2120,7 @@ const sendTemplateMessage = async ({
                             messageType: 'template',
                             direction: 'outbound',
                             language: initialLanguage,
-                            components: components || [],
+                            ...(Array.isArray(components) && components.length > 0 ? {} : { components: [] }),
                             relatedEntity,
                             onModel,
                             idempotencyKey,
