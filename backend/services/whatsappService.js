@@ -275,6 +275,7 @@ const TEMPLATE_CONFIG = {
     'mvss_vehicle_delivered': { lang: 'en', paramCount: 4 },
     'mvss_gate_pass_generated': { lang: 'en', paramCount: 4 },
     'mvss_invoice_generated': { lang: 'en', paramCount: 5 },
+    'mvss_invoice_doc': { lang: 'en', paramCount: 5, headerFormat: 'DOCUMENT', category: 'UTILITY' },
     'mvss_payment_received': { lang: 'en', paramCount: 5 },
     'mvss_payment_due': { lang: 'en', paramCount: 4 },
     'mvss_insurance_claim_update': { lang: 'en', paramCount: 4 },
@@ -326,7 +327,8 @@ const getHumanAutomationName = (name) => {
         'mvss_customer_followup': 'Customer Follow-up Check',
         'mvss_service_support': 'Customer Service Support',
         'mvss_inspection_completed': 'Inspection Completed (Disabled)',
-        'mvss_invoice_generated': 'Invoice Generated (Disabled)',
+        'mvss_invoice_generated': 'Invoice Generated Notification',
+        'mvss_invoice_doc': 'Customer Invoice PDF Document',
         'mvss_work_started': 'Work Started (Disabled)'
     };
     return map[name] || name;
@@ -804,12 +806,35 @@ const CANONICAL_TEMPLATES = {
         paramCount: 5,
         variableMapping: ['Customer Name', 'Vehicle Number', 'Invoice Number', 'Job Card Number', 'Grand Total'],
         automationKey: 'invoice_generated',
-        disabled: true,
         components: [
             {
                 type: 'BODY',
                 text: 'Dear {{1}},\n\nAn invoice has been generated for your vehicle {{2}} at MVSS Automobiles.\n\nInvoice No: {{3}}\nJob Card No: {{4}}\nTotal Amount: ₹{{5}}\n\nThank you,\nMVSS Automobiles',
                 example: { body_text: [['Valued Customer', 'TS09EA1234', 'MVSS/INV/26-27/005', 'MVSS/JC/26-27/053', '16,800.00']] }
+            }
+        ]
+    },
+    'mvss_invoice_doc': {
+        name: 'mvss_invoice_doc',
+        category: 'UTILITY',
+        language: 'en',
+        paramCount: 5,
+        headerFormat: 'DOCUMENT',
+        variableMapping: ['Customer Name', 'Vehicle Number', 'Invoice Number', 'Job Card Number', 'Grand Total'],
+        automationKey: 'invoice_generated',
+        components: [
+            {
+                type: 'HEADER',
+                format: 'DOCUMENT'
+            },
+            {
+                type: 'BODY',
+                text: 'Dear {{1}},\n\nYour service invoice for vehicle {{2}} is attached to this message.\n\nInvoice No: {{3}}\nJob Card No: {{4}}\nTotal Amount: ₹{{5}}\n\nThank you,\nMVSS Automobiles',
+                example: { body_text: [['Valued Customer', 'TS09EA1234', 'MVSS/INV/26-27/005', 'MVSS/JC/26-27/053', '16,800.00']] }
+            },
+            {
+                type: 'FOOTER',
+                text: 'MVSS Automobiles'
             }
         ]
     },
@@ -833,21 +858,21 @@ const CANONICAL_TEMPLATES = {
 
 /**
  * Central Automation Kill-Switches & Feature Flags
- * Per client requirements, the following 3 automations are explicitly DISABLED by default:
+ * Per client requirements, the following 2 automations remain DISABLED by default:
  * 1. Inspection Completed (mvss_inspection_completed)
- * 2. Invoice Generated (mvss_invoice_generated)
- * 3. Work Started (mvss_work_started)
- * 
- * All other approved automations (Welcome, Delivery, Feedback, Estimates, Payments, etc.) remain ENABLED.
+ * 2. Work Started (mvss_work_started)
+ *
+ * Invoice Generated / Invoice PDF (mvss_invoice_doc & mvss_invoice_generated) was explicitly enabled by owner directive on 2026-12-13.
+ * All other approved automations (Welcome, Delivery, Feedback, Estimates, Invoices, Payments, etc.) remain ENABLED.
  * Flags can be toggled via environment variables or runtime configuration methods.
  */
 const AUTOMATION_FLAGS = {
     // Disabled per client directive (can be re-enabled by setting env to 'true')
     inspection_completed: process.env.WA_ENABLE_INSPECTION_COMPLETED === 'true',
-    invoice_generated: process.env.WA_ENABLE_INVOICE_GENERATED === 'true',
     work_started: process.env.WA_ENABLE_WORK_STARTED === 'true',
 
     // Preserved active automations (default true unless explicitly set to 'false')
+    invoice_generated: process.env.WA_ENABLE_INVOICE_GENERATED !== 'false',
     welcome: process.env.WA_ENABLE_WELCOME !== 'false',
     estimate_created: process.env.WA_ENABLE_ESTIMATE_CREATED !== 'false',
     estimate_approved: process.env.WA_ENABLE_ESTIMATE_APPROVED !== 'false',
@@ -871,7 +896,7 @@ const getAutomationKey = (name) => {
     if (!name) return null;
     const clean = String(name).toLowerCase().replace(/^mvss_/, '').trim();
     if (clean === 'inspection_completed') return 'inspection_completed';
-    if (clean === 'invoice_generated') return 'invoice_generated';
+    if (clean === 'invoice_generated' || clean === 'invoice_doc') return 'invoice_generated';
     if (clean === 'work_started') return 'work_started';
     if (clean === 'welcome_customer' || clean === 'welcome') return 'welcome';
     if (clean === 'vehicle_ready') return 'vehicle_ready';
@@ -1269,6 +1294,24 @@ const getPhotoTemplateStatus = () => {
         ...baseSummary,
         docPhotoTemplate: docSummary,
         directPhotoTemplate: directSummary,
+        wabaId: getEffectiveWabaId(),
+        phoneNumberId: getEffectivePhoneNumberId(),
+        senderPhone: getEffectiveSenderPhone(),
+        phoneConnection: { ...phoneConnectionState }
+    };
+};
+
+/**
+ * Checks the live Meta approval status of the Invoice PDF document template (mvss_invoice_doc)
+ * and fallback text template (mvss_invoice_generated).
+ */
+const getInvoiceTemplateStatus = () => {
+    const invoiceDocTemplateName = process.env.META_WA_INVOICE_DOC_TEMPLATE || 'mvss_invoice_doc';
+    const docSummary = buildTemplateStatusSummary(invoiceDocTemplateName);
+    const textSummary = buildTemplateStatusSummary('mvss_invoice_generated');
+    return {
+        ...docSummary,
+        fallbackTextTemplate: textSummary,
         wabaId: getEffectiveWabaId(),
         phoneNumberId: getEffectivePhoneNumberId(),
         senderPhone: getEffectiveSenderPhone(),
@@ -2776,10 +2819,10 @@ const createDocumentTemplate = async (customAxios = axios) => {
 };
 
 /**
- * Create/register the Document-Header Vehicle Photos Utility Template (mvss_vehicle_photos_doc)
- * Enables immediate single-PDF delivery even outside the 24-hour customer service window.
+ * Shared helper to register a DOCUMENT-header template (e.g. mvss_vehicle_photos_doc, mvss_invoice_doc)
+ * against Meta WABA using a minimal valid sample PDF handle.
  */
-const createVehiclePhotosDocTemplate = async (customAxios = axios) => {
+const submitDocumentHeaderTemplate = async ({ templateName, sampleFileName = 'sample_document.pdf' }, customAxios = axios) => {
     customAxios = customAxios || axios;
     const token = process.env.META_WA_ACCESS_TOKEN;
     const wabaId = getEffectiveWabaId();
@@ -2788,12 +2831,11 @@ const createVehiclePhotosDocTemplate = async (customAxios = axios) => {
     }
 
     try {
-        // Avoid duplicate submission if already registered in WABA
         const existingRes = await customAxios.get(
-            `${GRAPH_API_BASE_URL}/${wabaId}/message_templates?name=mvss_vehicle_photos_doc&fields=name,status,language,category`,
+            `${GRAPH_API_BASE_URL}/${wabaId}/message_templates?name=${encodeURIComponent(templateName)}&fields=name,status,language,category`,
             { headers: { 'Authorization': `Bearer ${token}` } }
         ).catch(() => null);
-        const existingMatch = (existingRes?.data?.data || []).find(t => t.name === 'mvss_vehicle_photos_doc');
+        const existingMatch = (existingRes?.data?.data || []).find(t => t.name === templateName);
         if (existingMatch) {
             return {
                 success: true,
@@ -2810,11 +2852,11 @@ const createVehiclePhotosDocTemplate = async (customAxios = axios) => {
             headerHandle = await uploadSampleMediaHandle({
                 buffer: samplePdf,
                 fileType: 'application/pdf',
-                fileName: 'MVSS_JC_053_Vehicle_Photos.pdf',
+                fileName: sampleFileName,
                 token
             }, customAxios);
         } catch (handleErr) {
-            console.warn('[WhatsApp] Vehicle photos doc template resumable upload note:', handleErr.response?.data || handleErr.message);
+            console.warn(`[WhatsApp] ${templateName} resumable upload note:`, handleErr.response?.data || handleErr.message);
         }
 
         const headerComponent = {
@@ -2825,15 +2867,18 @@ const createVehiclePhotosDocTemplate = async (customAxios = axios) => {
             headerComponent.example = { header_handle: [headerHandle] };
         }
 
-        const spec = CANONICAL_TEMPLATES.mvss_vehicle_photos_doc;
+        const spec = CANONICAL_TEMPLATES[templateName];
+        if (!spec) {
+            return { success: false, error: `Canonical spec missing for template '${templateName}'` };
+        }
+        const nonHeaderComponents = (spec.components || []).filter(c => c.type !== 'HEADER');
         const payload = {
             name: spec.name,
-            category: 'UTILITY',
-            language: 'en',
+            category: spec.category || 'UTILITY',
+            language: spec.language || 'en',
             components: [
                 headerComponent,
-                spec.components[1],
-                spec.components[2]
+                ...nonHeaderComponents
             ]
         };
 
@@ -2847,13 +2892,35 @@ const createVehiclePhotosDocTemplate = async (customAxios = axios) => {
                 }
             }
         );
-        console.log('[WhatsApp] Vehicle photos DOCUMENT-header template submission response:', response.data);
+        console.log(`[WhatsApp] ${templateName} DOCUMENT-header template submission response:`, response.data);
         return { success: true, data: response.data };
     } catch (err) {
         const details = getMetaErrorDetails(err);
-        console.warn('[WhatsApp] Vehicle photos doc template registration note:', details.formatted);
+        console.warn(`[WhatsApp] ${templateName} doc template registration note:`, details.formatted);
         return { success: false, error: details.formatted, details };
     }
+};
+
+/**
+ * Create/register the Document-Header Vehicle Photos Utility Template (mvss_vehicle_photos_doc)
+ * Enables immediate single-PDF delivery even outside the 24-hour customer service window.
+ */
+const createVehiclePhotosDocTemplate = (customAxios = axios) => {
+    return submitDocumentHeaderTemplate({
+        templateName: 'mvss_vehicle_photos_doc',
+        sampleFileName: 'MVSS_JC_053_Vehicle_Photos.pdf'
+    }, customAxios);
+};
+
+/**
+ * Create/register the Document-Header Invoice PDF Utility Template (mvss_invoice_doc)
+ * Enables sending Invoice PDF attachments outside the 24-hour customer service window.
+ */
+const createInvoiceDocTemplate = (customAxios = axios) => {
+    return submitDocumentHeaderTemplate({
+        templateName: 'mvss_invoice_doc',
+        sampleFileName: 'MVSS_Invoice_005.pdf'
+    }, customAxios);
 };
 
 /**
@@ -2978,21 +3045,23 @@ const registerMissingTemplates = async (customAxios = axios) => {
                 }
                 continue;
             }
-            if (tmpl.headerFormat === 'DOCUMENT' && name === 'mvss_vehicle_photos_doc') {
-                const photoDocRes = await createVehiclePhotosDocTemplate(customAxios);
-                if (photoDocRes.success) {
-                    if (photoDocRes.alreadyExists) {
+            if (tmpl.headerFormat === 'DOCUMENT' && (name === 'mvss_vehicle_photos_doc' || name === 'mvss_invoice_doc')) {
+                const docTplRes = name === 'mvss_invoice_doc'
+                    ? await createInvoiceDocTemplate(customAxios)
+                    : await createVehiclePhotosDocTemplate(customAxios);
+                if (docTplRes.success) {
+                    if (docTplRes.alreadyExists) {
                         summary.alreadyExisting.push(name);
                     } else {
                         summary.newlySubmitted.push({
                             name,
-                            id: photoDocRes.data?.id,
-                            status: photoDocRes.data?.status || 'PENDING',
-                            category: photoDocRes.data?.category || 'UTILITY'
+                            id: docTplRes.data?.id,
+                            status: docTplRes.data?.status || 'PENDING',
+                            category: docTplRes.data?.category || 'UTILITY'
                         });
                     }
                 } else {
-                    summary.failed.push({ name, error: photoDocRes.error });
+                    summary.failed.push({ name, error: docTplRes.error });
                 }
                 continue;
             }
@@ -3119,6 +3188,7 @@ module.exports = {
     subscribeWebhookApp,
     createDocumentTemplate,
     createVehiclePhotosDocTemplate,
+    createInvoiceDocTemplate,
     createDirectPhotoTemplate,
     registerMissingTemplates,
     getMetaErrorDetails,
@@ -3140,6 +3210,7 @@ module.exports = {
     setAutomationEnabled,
     getAutomationStatus,
     getPhotoTemplateStatus,
+    getInvoiceTemplateStatus,
     getSenderConnectionStatus,
     verifyLiveSenderRegistration,
     ensureSenderRegistered,

@@ -7,11 +7,230 @@ const Vehicle = require('../models/Vehicle');
 const Inventory = require('../models/Inventory');
 const { auth, restrictTo } = require('../middleware/auth');
 const { logAction } = require('../utils/logger');
-const { generateInvoicePDF, generateGatePassPDF } = require('../utils/pdfGenerator');
+const { generateInvoicePDF, generateInvoicePDFBuffer, generateGatePassPDF } = require('../utils/pdfGenerator');
 const numberToWords = require('../utils/numberToWords');
 const { getNextSequence } = require('../utils/documentNumbering');
 const { resolvePaymentDetails, resolveAuthoritativeDeliveryDate, normalizePaymentMode } = require('../services/paymentResolutionService');
 const router = express.Router();
+
+/**
+ * Generates the Invoice PDF buffer, uploads it to Meta Cloud API, and dispatches
+ * it via mvss_invoice_doc (DOCUMENT header, works 24/7) with active-session /
+ * text-template fallbacks while mvss_invoice_doc awaits Meta approval.
+ */
+async function sendCustomerInvoiceWhatsApp({ invoiceId, user, force = false }) {
+  const {
+    sendTemplateMessage,
+    sendDocumentMessage,
+    uploadMediaToMeta,
+    validateCustomerContact,
+    isAutomationEnabled,
+    isCustomerSessionActive,
+    getInvoiceTemplateStatus
+  } = require('../services/whatsappService');
+
+  if (!isAutomationEnabled('mvss_invoice_generated')) {
+    return {
+      success: false,
+      skipped: true,
+      disabled: true,
+      status: 400,
+      error: "Automation 'mvss_invoice_generated' is currently disabled."
+    };
+  }
+
+  const invoice = await Invoice.findById(invoiceId);
+  if (!invoice) {
+    return { success: false, status: 404, error: 'Invoice not found.' };
+  }
+
+  const custId = (invoice.customerId && invoice.customerId._id) ? invoice.customerId._id : invoice.customerId;
+  const vehId = (invoice.vehicleId && invoice.vehicleId._id) ? invoice.vehicleId._id : invoice.vehicleId;
+  const [customer, vehicle, jc] = await Promise.all([
+    custId ? Customer.findById(custId).lean() : null,
+    vehId ? Vehicle.findById(vehId).lean() : null,
+    invoice.jobCardId ? JobCard.findById(invoice.jobCardId).lean() : null
+  ]);
+
+  const rawPhone = customer ? (customer.mobile || customer.phone || customer.contactNumber) : null;
+  const contactCheck = validateCustomerContact(customer, rawPhone);
+  if (!contactCheck.valid) {
+    return {
+      success: false,
+      status: 400,
+      missingPhone: true,
+      error: contactCheck.reason || 'Valid customer WhatsApp mobile number is required.'
+    };
+  }
+
+  const customerName = String(customer?.name || 'Valued Customer').trim();
+  const vehicleNumber = String(vehicle?.vehicleNumber || vehicle?.regNo || 'your vehicle').trim().toUpperCase();
+  const invoiceNumber = String(invoice.invoiceNo || 'N/A').trim();
+  const jobCardNumber = String(jc?.jobCardNo || invoice.roNumber || invoice.jobCardId?.toString() || 'N/A').trim();
+  const grandTotalNum = Number(invoice.totals?.roundedGrandTotal || invoice.totals?.grandTotal || 0);
+  const grandTotalFormatted = grandTotalNum.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const revCount = invoice.revisionHistory?.length || 0;
+
+  if (!Array.isArray(invoice.whatsappHistory)) invoice.whatsappHistory = [];
+  if (!force) {
+    const priorAccepted = invoice.whatsappHistory.find(h =>
+      h.stage === 'INVOICE_GENERATED' &&
+      ['sent', 'delivered', 'read', 'accepted'].includes(h.status) &&
+      h.messageId
+    );
+    if (priorAccepted) {
+      return {
+        success: true,
+        alreadySent: true,
+        status: 200,
+        messageId: priorAccepted.messageId,
+        templateName: priorAccepted.templateName,
+        mediaId: priorAccepted.mediaId || null,
+        invoice
+      };
+    }
+  }
+
+  const safeInvSlug = invoiceNumber.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const pdfFilename = `MVSS_Invoice_${safeInvSlug}.pdf`;
+  const pdfCustomer = customer || { name: customerName, mobile: contactCheck.phone };
+  const pdfVehicle = vehicle || { vehicleNumber, make: 'N/A', model: 'N/A' };
+  const pdfBuffer = await generateInvoicePDFBuffer(invoice, pdfCustomer, pdfVehicle);
+  if (!pdfBuffer || pdfBuffer.length === 0) {
+    return { success: false, status: 500, error: 'Generated Invoice PDF is empty.' };
+  }
+
+  const invoiceTemplateStatus = typeof getInvoiceTemplateStatus === 'function'
+    ? getInvoiceTemplateStatus()
+    : { approved: false, fallbackTextTemplate: { approved: true } };
+
+  let mediaId = null;
+  if (invoiceTemplateStatus?.approved || (await isCustomerSessionActive(contactCheck.phone)).active) {
+    try {
+      const uploadRes = await uploadMediaToMeta({
+        buffer: pdfBuffer,
+        filename: pdfFilename,
+        mimeType: 'application/pdf'
+      });
+      if (uploadRes?.success && uploadRes?.mediaId) {
+        mediaId = uploadRes.mediaId;
+      }
+    } catch (uploadErr) {
+      console.warn(`[Invoice Automation] Meta PDF media pre-upload failed for ${invoiceNumber}:`, uploadErr.message);
+    }
+  }
+
+  const correlationKey = force
+    ? `invoice_pdf_${invoice._id}_rev${revCount}_${Date.now()}`
+    : `invoice_pdf_${invoice._id}_rev${revCount}`;
+
+  let waResult = null;
+  let usedTemplateName = 'mvss_invoice_doc';
+  let usedDeliveryMode = 'pdf_template';
+
+  if (invoiceTemplateStatus?.approved && mediaId) {
+    waResult = await sendTemplateMessage({
+      to: contactCheck.phone,
+      templateName: invoiceTemplateStatus.templateName || 'mvss_invoice_doc',
+      components: [
+        {
+          type: 'header',
+          parameters: [{ type: 'document', document: { id: mediaId, filename: pdfFilename } }]
+        },
+        {
+          type: 'body',
+          parameters: [
+            { type: 'text', text: customerName },
+            { type: 'text', text: vehicleNumber },
+            { type: 'text', text: invoiceNumber },
+            { type: 'text', text: jobCardNumber },
+            { type: 'text', text: grandTotalFormatted }
+          ]
+        }
+      ],
+      recipientName: customerName,
+      relatedEntity: invoice._id,
+      onModel: 'Invoice',
+      idempotencyKey: correlationKey
+    });
+    usedTemplateName = invoiceTemplateStatus.templateName || 'mvss_invoice_doc';
+    usedDeliveryMode = 'pdf_template';
+  } else {
+    const sessionState = await isCustomerSessionActive(contactCheck.phone);
+    if (sessionState?.active) {
+      const caption = `Dear ${customerName}, please find attached your Invoice PDF (${invoiceNumber}) for Vehicle ${vehicleNumber} (Job Card: ${jobCardNumber}) of amount Rs. ${grandTotalFormatted} from MVSS Automobiles.`;
+      waResult = await sendDocumentMessage({
+        to: contactCheck.phone,
+        pdfBuffer,
+        filename: pdfFilename,
+        caption,
+        recipientName: customerName,
+        relatedEntity: invoice._id,
+        onModel: 'Invoice',
+        idempotencyKey: correlationKey
+      });
+      mediaId = waResult?.mediaId || mediaId;
+      usedTemplateName = 'document_attachment';
+      usedDeliveryMode = 'session_pdf';
+    } else {
+      waResult = await sendTemplateMessage({
+        to: contactCheck.phone,
+        templateName: 'mvss_invoice_generated',
+        components: [
+          {
+            type: 'body',
+            parameters: [
+              { type: 'text', text: customerName },
+              { type: 'text', text: vehicleNumber },
+              { type: 'text', text: invoiceNumber },
+              { type: 'text', text: jobCardNumber },
+              { type: 'text', text: grandTotalFormatted }
+            ]
+          }
+        ],
+        recipientName: customerName,
+        relatedEntity: invoice._id,
+        onModel: 'Invoice',
+        idempotencyKey: force ? `invoice_generated_${invoice._id}_rev${revCount}_${Date.now()}` : `invoice_generated_${invoice._id}_rev${revCount}`
+      });
+      usedTemplateName = 'mvss_invoice_generated';
+      usedDeliveryMode = 'text_template_fallback';
+    }
+  }
+
+  const sentAt = new Date();
+  const messageId = waResult?.messageId || '';
+  invoice.whatsappHistory.push({
+    stage: 'INVOICE_GENERATED',
+    recipientPhone: contactCheck.phone,
+    templateName: usedTemplateName,
+    deliveryMode: usedDeliveryMode,
+    pdfFilename,
+    mediaId: mediaId || '',
+    messageId,
+    finalAmount: grandTotalNum,
+    status: 'sent',
+    trackingStatus: 'SUBMITTED',
+    sentAt,
+    sentBy: user?._id,
+    sentByName: user?.name || user?.username || 'Authorized User'
+  });
+  invoice.isSent = true;
+  invoice.sentStatus = 'Sent';
+  await invoice.save();
+
+  return {
+    success: true,
+    status: 200,
+    messageId,
+    mediaId,
+    pdfFilename,
+    templateName: usedTemplateName,
+    deliveryMode: usedDeliveryMode,
+    recipientPhone: contactCheck.masked,
+    invoice
+  };
+}
 
 // Helper to auto-generate Invoice Number
 const generateInvoiceNo = async () => {
@@ -614,82 +833,25 @@ router.put('/:id', auth, restrictTo('Super Admin', 'Admin', 'Accounts', 'Account
       // [Stage 2] Invoice finalized
       console.log(`[Invoice] [Stage 2] Invoice finalized successfully: ID=${invoice._id}, InvoiceNo=${invoice.invoiceNo}, JobCard=${invoice.jobCardId}`);
 
-      // WhatsApp Integration: Invoice Generated
+      // WhatsApp Integration: Automatic Invoice PDF dispatch on Finalization
       try {
-        const Customer = require('../models/Customer');
-        const VehicleModel = require('../models/Vehicle');
-        const JobCard = require('../models/JobCard');
-        const { sendTemplateMessage, validateCustomerContact, isAutomationEnabled } = require('../services/whatsappService');
-
-        const custId = (invoice.customerId && invoice.customerId._id) ? invoice.customerId._id : invoice.customerId;
-        const vehId = (invoice.vehicleId && invoice.vehicleId._id) ? invoice.vehicleId._id : invoice.vehicleId;
-
-        const customer = (invoice.customerId && invoice.customerId.name && (invoice.customerId.mobile || invoice.customerId.phone))
-          ? invoice.customerId
-          : (custId ? await Customer.findById(custId).lean() : null);
-
-        const vehicle = (invoice.vehicleId && (invoice.vehicleId.vehicleNumber || invoice.vehicleId.regNo))
-          ? invoice.vehicleId
-          : (vehId ? await VehicleModel.findById(vehId).lean() : null);
-
-        const jc = invoice.jobCardId ? await JobCard.findById(invoice.jobCardId).lean() : null;
-
-        const rawPhone = customer ? (customer.mobile || customer.phone || customer.contactNumber) : null;
-        const customerName = String(customer?.name || 'Valued Customer').trim();
-        const vehicleNumber = String(vehicle?.vehicleNumber || vehicle?.regNo || 'your vehicle').trim();
-        const invoiceNumber = String(invoice.invoiceNo || 'N/A').trim();
-        const jobCardNumber = String(jc?.jobCardNo || invoice.jobCardId?.toString() || 'N/A').trim();
-        const grandTotal = String(invoice.totals?.roundedGrandTotal || invoice.totals?.grandTotal || '0').trim();
-
-        const templateName = 'mvss_invoice_generated';
-        if (!isAutomationEnabled(templateName)) {
-          console.log(`[Invoice Automation] '${templateName}' is DISABLED by client configuration. Skipping WhatsApp notification for Invoice ${invoiceNumber}.`);
-        } else {
-          const contactCheck = validateCustomerContact(customer, rawPhone);
-          const correlationKey = `invoice_generated_${invoice._id}_rev${invoice.revisionHistory?.length || 0}`;
-
-          // [Stage 3] Automation event triggered
-          console.log(`[Invoice Automation] [Stage 3] Automation event triggered: Event="Invoice Finalized", InvoiceNo=${invoiceNumber}, JobCardNo=${jobCardNumber}`);
-
-          // [Stage 4] Customer contact/template validation result
-          console.log(`[Invoice Automation] [Stage 4] Contact/template validation result: Customer="${customerName}", Phone="${contactCheck.masked}", Valid=${contactCheck.valid}, Template="${templateName}"${!contactCheck.valid ? `, Reason="${contactCheck.reason}"` : ''}`);
-
-          if (contactCheck.valid) {
-          // [Stage 5] WhatsApp send attempted
-          console.log(`[Invoice Automation] [Stage 5] WhatsApp send attempted: To=${contactCheck.masked}, Template=${templateName}, CorrelationKey=${correlationKey}`);
-
-          try {
-            const waResult = await sendTemplateMessage({
-              to: contactCheck.phone,
-              templateName,
-              components: [
-                {
-                  type: 'body',
-                  parameters: [
-                    { type: 'text', text: customerName },
-                    { type: 'text', text: vehicleNumber },
-                    { type: 'text', text: invoiceNumber },
-                    { type: 'text', text: jobCardNumber },
-                    { type: 'text', text: grandTotal }
-                  ]
-                }
-              ],
-              recipientName: customerName,
-              relatedEntity: invoice._id,
-              onModel: 'Invoice',
-              idempotencyKey: correlationKey
-            });
-
-            // [Stage 6] Meta response accepted
-            console.log(`[Invoice Automation] [Stage 6] Meta response accepted: Invoice=${invoiceNumber}, wamid=${waResult.messageId || 'duplicate_skipped'}, Status=${waResult.status || 'accepted'}`);
-          } catch (waSendErr) {
-            // [Stage 6] Meta response failed (isolated, does not fail invoice update)
-            console.error(`[Invoice Automation] [Stage 6] Meta response failed: Invoice=${invoiceNumber}, Error=${waSendErr.message || waSendErr}`);
-          }
-        } else {
-          console.warn(`[Invoice Automation] [Stage 4] Skipping WhatsApp dispatch: ${contactCheck.reason}`);
+        const waOutcome = await sendCustomerInvoiceWhatsApp({
+          invoiceId: invoice._id,
+          user: req.user,
+          force: false
+        });
+        if (waOutcome?.invoice) {
+          invoice.whatsappHistory = waOutcome.invoice.whatsappHistory;
+          invoice.isSent = waOutcome.invoice.isSent;
+          invoice.sentStatus = waOutcome.invoice.sentStatus;
         }
-      }
+        if (waOutcome?.skipped) {
+          console.log(`[Invoice Automation] Skipped WhatsApp dispatch for ${invoice.invoiceNo}: ${waOutcome.error}`);
+        } else if (waOutcome?.success) {
+          console.log(`[Invoice Automation] Dispatched Invoice PDF/notification for ${invoice.invoiceNo}: template=${waOutcome.templateName}, wamid=${waOutcome.messageId || 'duplicate'}`);
+        } else if (waOutcome?.error) {
+          console.warn(`[Invoice Automation] Dispatch warning for ${invoice.invoiceNo}: ${waOutcome.error}`);
+        }
       } catch (waError) {
         console.error('[Invoice Automation] Unexpected error in WhatsApp invoice generated hook:', waError.message || waError);
       }
@@ -772,66 +934,20 @@ router.put('/:id/finalize', auth, restrictTo('Super Admin', 'Admin', 'Accounts',
     await calculateBillingSummary(invoice.jobCardId);
     await logAction(req.user, 'INVOICE_FINALIZE', `Finalized Invoice ${invoice.invoiceNo} & deducted inventory items`, req);
 
-    // WhatsApp Notification
+    // WhatsApp Notification (Automatic Invoice PDF dispatch)
     try {
-      const Customer = require('../models/Customer');
-      const VehicleModel = require('../models/Vehicle');
-      const JobCard = require('../models/JobCard');
-      const { sendTemplateMessage, validateCustomerContact, isAutomationEnabled } = require('../services/whatsappService');
-
-      const custId = (invoice.customerId && invoice.customerId._id) ? invoice.customerId._id : invoice.customerId;
-      const vehId = (invoice.vehicleId && invoice.vehicleId._id) ? invoice.vehicleId._id : invoice.vehicleId;
-
-      const customer = (invoice.customerId && invoice.customerId.name && (invoice.customerId.mobile || invoice.customerId.phone))
-        ? invoice.customerId
-        : (custId ? await Customer.findById(custId).lean() : null);
-
-      const vehicle = (invoice.vehicleId && (invoice.vehicleId.vehicleNumber || invoice.vehicleId.regNo))
-        ? invoice.vehicleId
-        : (vehId ? await VehicleModel.findById(vehId).lean() : null);
-
-      const jc = invoice.jobCardId ? await JobCard.findById(invoice.jobCardId).lean() : null;
-
-      const rawPhone = customer ? (customer.mobile || customer.phone || customer.contactNumber) : null;
-      const customerName = String(customer?.name || 'Valued Customer').trim();
-      const vehicleNumber = String(vehicle?.vehicleNumber || vehicle?.regNo || 'your vehicle').trim();
-      const invoiceNumber = String(invoice.invoiceNo || 'N/A').trim();
-      const jobCardNumber = String(jc?.jobCardNo || invoice.jobCardId?.toString() || 'N/A').trim();
-      const grandTotal = String(invoice.totals?.roundedGrandTotal || invoice.totals?.grandTotal || '0').trim();
-
-      const templateName = 'mvss_invoice_generated';
-      if (!isAutomationEnabled(templateName)) {
-        console.log(`[Invoice Automation] '${templateName}' is DISABLED by client configuration. Skipping WhatsApp notification for Invoice ${invoiceNumber}.`);
-      } else {
-        const contactCheck = validateCustomerContact(customer, rawPhone);
-        const correlationKey = `invoice_generated_${invoice._id}_rev${invoice.revisionHistory?.length || 0}`;
-
-        if (contactCheck.valid) {
-        try {
-          await sendTemplateMessage({
-            to: contactCheck.phone,
-            templateName,
-            components: [
-              {
-                type: 'body',
-                parameters: [
-                  { type: 'text', text: customerName },
-                  { type: 'text', text: vehicleNumber },
-                  { type: 'text', text: invoiceNumber },
-                  { type: 'text', text: jobCardNumber },
-                  { type: 'text', text: grandTotal }
-                ]
-              }
-            ],
-            recipientName: customerName,
-            relatedEntity: invoice._id,
-            onModel: 'Invoice',
-            idempotencyKey: correlationKey
-          });
-        } catch (waSendErr) {
-          console.error(`[Invoice Automation] Meta response failed: Invoice=${invoiceNumber}, Error=${waSendErr.message || waSendErr}`);
-        }
+      const waOutcome = await sendCustomerInvoiceWhatsApp({
+        invoiceId: invoice._id,
+        user: req.user,
+        force: false
+      });
+      if (waOutcome?.invoice) {
+        invoice.whatsappHistory = waOutcome.invoice.whatsappHistory;
+        invoice.isSent = waOutcome.invoice.isSent;
+        invoice.sentStatus = waOutcome.invoice.sentStatus;
       }
+      if (waOutcome?.error && !waOutcome?.skipped) {
+        console.warn(`[Invoice Automation] Finalize WhatsApp warning for ${invoice.invoiceNo}: ${waOutcome.error}`);
       }
     } catch (waError) {
       console.error('[Invoice Automation] Unexpected error in WhatsApp invoice finalize hook:', waError.message || waError);
@@ -968,6 +1084,31 @@ router.post('/:id/send', auth, async (req, res) => {
     res.send({ message: 'Invoice sent successfully.', invoice });
   } catch (error) {
     res.status(500).send({ error: 'Failed to send invoice: ' + error.message });
+  }
+});
+
+// POST: Send / Resend Invoice PDF directly via WhatsApp Cloud API
+router.post('/:id/send-whatsapp', auth, restrictTo('Super Admin', 'Admin', 'Accounts', 'Accounts Executive', 'Service'), async (req, res) => {
+  try {
+    const force = Boolean(req.body?.force);
+    const result = await sendCustomerInvoiceWhatsApp({
+      invoiceId: req.params.id,
+      user: req.user,
+      force
+    });
+    if (!result.success) {
+      return res.status(result.status || 400).send({
+        success: false,
+        error: result.error,
+        missingPhone: Boolean(result.missingPhone),
+        disabled: Boolean(result.disabled)
+      });
+    }
+    await logAction(req.user, 'INVOICE_WHATSAPP_SEND', `Sent Invoice ${result.invoice?.invoiceNo} PDF on WhatsApp (${result.templateName})`, req);
+    return res.send(result);
+  } catch (error) {
+    console.error('[Invoice] send-whatsapp error:', error);
+    return res.status(500).send({ success: false, error: 'Failed to send Invoice PDF via WhatsApp: ' + error.message });
   }
 });
 

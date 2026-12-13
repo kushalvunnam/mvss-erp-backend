@@ -2197,11 +2197,31 @@ function generatePaymentReceiptPDF({ receiptNo, receiptDate, payment, jobCard, i
   doc.end();
 }
 
+/**
+ * Renders generateInvoicePDF into a Promise<Buffer> for media upload / WhatsApp delivery.
+ */
+function generateInvoicePDFBuffer(invoice, customer, vehicle) {
+  const { PassThrough } = require('stream');
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    const pass = new PassThrough();
+    pass.on('data', (chunk) => chunks.push(chunk));
+    pass.on('end', () => resolve(Buffer.concat(chunks)));
+    pass.on('error', reject);
+    try {
+      generateInvoicePDF(invoice, customer, vehicle, pass);
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
+
 module.exports = {
   generateJobCardPDF,
   generateEstimatePDF,
   generateCustomerEstimatePDF,
   generateInvoicePDF,
+  generateInvoicePDFBuffer,
   generateGatePassPDF,
   generatePaymentReceiptPDF,
 };

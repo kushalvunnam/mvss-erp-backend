@@ -328,6 +328,28 @@ const invoiceSchema = new mongoose.Schema({
     user: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     userName: { type: String, default: '' },
     reason: { type: String, default: '' }
+  }],
+  whatsappHistory: [{
+    stage: { type: String, default: 'INVOICE_GENERATED' },
+    recipientPhone: { type: String, default: '' },
+    templateName: { type: String, default: '' },
+    deliveryMode: { type: String, default: 'pdf_template' },
+    pdfFilename: { type: String, default: '' },
+    mediaId: { type: String, default: '' },
+    messageId: { type: String, default: '' },
+    finalAmount: { type: Number, default: 0 },
+    status: { type: String, default: 'sent' },
+    trackingStatus: {
+      type: String,
+      enum: ['PDF_GENERATED', 'MEDIA_UPLOADED', 'QUEUED', 'SUBMITTED', 'SENT', 'DELIVERED', 'READ', 'FAILED']
+    },
+    error: { type: String, default: '' },
+    sentAt: { type: Date, default: Date.now },
+    deliveredAt: Date,
+    readAt: Date,
+    failedAt: Date,
+    sentBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    sentByName: { type: String, default: '' }
   }]
 }, {
   timestamps: true,

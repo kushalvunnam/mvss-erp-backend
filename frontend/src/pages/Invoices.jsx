@@ -14,11 +14,14 @@ export default function Invoices({ token, user, setActiveTab }) {
   const [selectedInvoiceId, setSelectedInvoiceId] = useState(null);
   const [selectedInvoice, setSelectedInvoice] = useState(null);
   
-  // Modals for Mock sharing
+  // Modals for sharing & Cloud API WhatsApp Invoice PDF
   const [shareModal, setShareModal] = useState({ show: false, type: 'whatsapp', invoice: null });
   const [sharePhone, setSharePhone] = useState('');
   const [shareEmail, setShareEmail] = useState('');
   const [shareSuccess, setShareSuccess] = useState(false);
+  const [isSendingWhatsapp, setIsSendingWhatsapp] = useState(false);
+  const [whatsappSendError, setWhatsappSendError] = useState('');
+  const [whatsappSendResult, setWhatsappSendResult] = useState(null);
 
   // Payment recording modal state
   const [paymentModalInvoice, setPaymentModalInvoice] = useState(null);
@@ -125,9 +128,26 @@ export default function Invoices({ token, user, setActiveTab }) {
   const openShare = (inv, type) => {
     console.log('[Invoice Action: Share/Email/WhatsApp Dialog]', { type, invoice: inv });
     setShareModal({ show: true, type, invoice: inv });
-    setSharePhone(inv.customerId?.mobile || '');
+    setSharePhone(inv.customerId?.mobile || inv.customerId?.phone || '');
     setShareEmail(inv.customerId?.email || '');
     setShareSuccess(false);
+    setWhatsappSendError('');
+    setWhatsappSendResult(null);
+  };
+
+  const getLatestInvoiceWaStatus = (inv) => {
+    const hist = Array.isArray(inv?.whatsappHistory) ? inv.whatsappHistory : [];
+    if (hist.length === 0) return null;
+    const latest = hist[hist.length - 1];
+    const tracking = String(latest.trackingStatus || '').toUpperCase();
+    const raw = String(latest.status || '').toLowerCase();
+    if (raw === 'read' || tracking === 'READ') return { label: 'READ', cls: 'bg-emerald-100 text-emerald-700' };
+    if (raw === 'delivered' || tracking === 'DELIVERED') return { label: 'DELIVERED', cls: 'bg-emerald-100 text-emerald-700' };
+    if (raw === 'failed' || tracking === 'FAILED') return { label: 'FAILED', cls: 'bg-red-100 text-red-700' };
+    if (raw === 'sent' || raw === 'accepted' || tracking === 'SUBMITTED' || tracking === 'SENT') {
+      return { label: 'SUBMITTED', cls: 'bg-amber-100 text-amber-700' };
+    }
+    return null;
   };
 
   const handleLogShare = async (inv) => {
@@ -148,22 +168,38 @@ export default function Invoices({ token, user, setActiveTab }) {
     if (!inv) return;
 
     if (shareModal.type === 'whatsapp') {
-      console.log('[Invoice Action: WhatsApp Share Redirect]', inv);
-      const text = `Dear ${inv.customerId?.type === 'Corporate' && inv.billingNameOption !== 'ContactPerson' && inv.customerId?.companyName ? inv.customerId.companyName : (inv.customerId?.name || 'Customer')},\nYour vehicle ${inv.vehicleId?.vehicleNumber || 'TS09'} is ready! Invoice ${inv.invoiceNo} of amount ₹${inv.totals?.grandTotal?.toLocaleString()} generated. Download: ${API_BASE_URL}/invoices/${inv._id}/pdf\nThanks, MVSS Automobiles.`;
-      
-      const phoneClean = sharePhone.replace(/[^0-9]/g, '');
-      const formattedPhone = phoneClean.length === 10 ? `91${phoneClean}` : phoneClean;
-      
-      const whatsappUrl = `https://api.whatsapp.com/send?phone=${formattedPhone}&text=${encodeURIComponent(text)}`;
-      window.open(whatsappUrl, '_blank');
-      
-      await handleLogShare(inv);
-      
-      setShareSuccess(true);
-      setTimeout(() => {
-        setShareModal({ show: false, type: 'whatsapp', invoice: null });
-        setShareSuccess(false);
-      }, 1500);
+      if (token === 'mock_jwt_token_for_offline_demo') {
+        executeMockShare();
+        return;
+      }
+      setIsSendingWhatsapp(true);
+      setWhatsappSendError('');
+      try {
+        const res = await fetch(`${API_BASE_URL}/invoices/${inv._id}/send-whatsapp`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`
+          },
+          body: JSON.stringify({ force: Boolean(inv.whatsappHistory?.length) })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+          setWhatsappSendError(data.error || `Failed to send Invoice PDF (HTTP ${res.status})`);
+          return;
+        }
+        setWhatsappSendResult(data);
+        setShareSuccess(true);
+        if (typeof fetchInvoices === 'function') fetchInvoices();
+        setTimeout(() => {
+          setShareModal({ show: false, type: 'whatsapp', invoice: null });
+          setShareSuccess(false);
+        }, 1800);
+      } catch (err) {
+        setWhatsappSendError(err.message || 'Network error while sending Invoice PDF');
+      } finally {
+        setIsSendingWhatsapp(false);
+      }
       return;
     }
 
@@ -1331,10 +1367,18 @@ export default function Invoices({ token, user, setActiveTab }) {
                     </button>
 
                     <button
-                      onClick={(e) => openShare(selectedInvoice, 'whatsapp')}
+                      onClick={() => openShare(selectedInvoice, 'whatsapp')}
                       className="flex items-center justify-center gap-2 px-3 py-2 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/20 dark:hover:bg-emerald-900/30 text-emerald-700 dark:text-emerald-400 rounded-xl transition-all border border-emerald-100 dark:border-emerald-900/30 font-bold"
                     >
-                      <MessageSquare className="w-3.5 h-3.5" /> WhatsApp
+                      <MessageSquare className="w-3.5 h-3.5" /> WhatsApp PDF
+                      {(() => {
+                        const waBadge = getLatestInvoiceWaStatus(selectedInvoice);
+                        return waBadge ? (
+                          <span className={`px-1.5 py-0.5 rounded text-[9px] font-black ${waBadge.cls}`}>
+                            {waBadge.label}
+                          </span>
+                        ) : null;
+                      })()}
                     </button>
 
                     {isBillingOrAdmin && (
@@ -1490,14 +1534,20 @@ export default function Invoices({ token, user, setActiveTab }) {
             {shareSuccess ? (
               <div className="flex flex-col items-center justify-center py-10 space-y-3">
                 <CheckCircle2 className="w-12 h-12 text-emerald-500 animate-bounce" />
-                <h4 className="text-sm font-bold text-slate-850 dark:text-white">Message Dispatched!</h4>
-                <p className="text-[10px] text-slate-400 font-semibold">Simulated API webhook triggered successfully.</p>
+                <h4 className="text-sm font-bold text-slate-850 dark:text-white">
+                  {shareModal.type === 'whatsapp' ? 'Invoice PDF Submitted to Meta!' : 'Message Dispatched!'}
+                </h4>
+                <p className="text-[10px] text-slate-400 font-semibold text-center">
+                  {shareModal.type === 'whatsapp'
+                    ? `Template: ${whatsappSendResult?.templateName || 'mvss_invoice_doc'} • wamid: ${whatsappSendResult?.messageId || 'accepted'}`
+                    : 'Invoice email dispatch recorded.'}
+                </p>
               </div>
             ) : (
               <div className="space-y-4">
                 <div className="flex justify-between items-center">
                   <h3 className="text-sm font-black text-slate-850 dark:text-white uppercase tracking-wider">
-                    {shareModal.type === 'whatsapp' ? 'Share Invoice on WhatsApp' : 'Dispatch Email Invoice'}
+                    {shareModal.type === 'whatsapp' ? 'Send Invoice PDF on WhatsApp' : 'Dispatch Email Invoice'}
                   </h3>
                   <button
                     type="button"
@@ -1510,13 +1560,18 @@ export default function Invoices({ token, user, setActiveTab }) {
                 
                 {shareModal.type === 'whatsapp' ? (
                   <div>
-                    <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wide mb-1">WhatsApp Number</label>
+                    <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wide mb-1">Customer WhatsApp Number (From Customer Record)</label>
                     <input
                       type="tel"
-                      value={sharePhone}
-                      onChange={(e) => setSharePhone(e.target.value)}
-                      className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-850 rounded-xl font-bold focus:outline-none"
+                      readOnly
+                      value={sharePhone || 'No valid customer mobile saved'}
+                      className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-850 rounded-xl font-bold text-slate-600 dark:text-slate-300 focus:outline-none"
                     />
+                    {whatsappSendError && (
+                      <div className="mt-2 p-2.5 bg-red-50 border border-red-200 rounded-xl text-[11px] text-red-700 font-semibold">
+                        {whatsappSendError}
+                      </div>
+                    )}
                   </div>
                 ) : (
                   <div>
@@ -1531,13 +1586,15 @@ export default function Invoices({ token, user, setActiveTab }) {
                 )}
 
                 <div>
-                  <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wide mb-1">Pre-compiled Message Template</label>
+                  <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wide mb-1">
+                    {shareModal.type === 'whatsapp' ? 'Invoice PDF & Message Details' : 'Pre-compiled Message Template'}
+                  </label>
                   <textarea
                     rows="4"
                     readOnly
                     value={
                       shareModal.type === 'whatsapp' 
-                        ? `Dear ${shareModal.invoice?.customerId?.type === 'Corporate' && shareModal.invoice?.billingNameOption !== 'ContactPerson' && shareModal.invoice?.customerId?.companyName ? shareModal.invoice.customerId.companyName : (shareModal.invoice?.customerId?.name || 'Customer')},\nYour vehicle ${shareModal.invoice?.vehicleId?.vehicleNumber || 'TS09'} is ready! Invoice ${shareModal.invoice?.invoiceNo} of amount ₹${shareModal.invoice?.totals?.grandTotal?.toLocaleString()} generated. Download: ${API_BASE_URL}/invoices/${shareModal.invoice?._id}/pdf\nThanks, MVSS Automobiles.`
+                        ? `Dear ${shareModal.invoice?.customerId?.type === 'Corporate' && shareModal.invoice?.billingNameOption !== 'ContactPerson' && shareModal.invoice?.customerId?.companyName ? shareModal.invoice.customerId.companyName : (shareModal.invoice?.customerId?.name || 'Customer')},\nAttached PDF: MVSS_Invoice_${String(shareModal.invoice?.invoiceNo || '').replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf\nVehicle: ${shareModal.invoice?.vehicleId?.vehicleNumber || 'N/A'}\nInvoice No: ${shareModal.invoice?.invoiceNo}\nTotal Amount: ₹${(shareModal.invoice?.totals?.roundedGrandTotal || shareModal.invoice?.totals?.grandTotal || 0).toLocaleString()}`
                         : `Subject: Tax Invoice - MVSS Automobiles\n\nDear Customer,\nPlease find attached your tax invoice details for repairs on vehicle ${shareModal.invoice?.vehicleId?.vehicleNumber || 'TS09'}.\nInvoice No: ${shareModal.invoice?.invoiceNo}\nNet Total: ₹${shareModal.invoice?.totals?.grandTotal?.toLocaleString()}\nDownload copy: ${API_BASE_URL}/invoices/${shareModal.invoice?._id}/pdf`
                     }
                     className="w-full p-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-850 rounded-xl text-[10px] font-medium text-slate-500 resize-none focus:outline-none"
@@ -1554,10 +1611,11 @@ export default function Invoices({ token, user, setActiveTab }) {
                   </button>
                   <button
                     type="button"
-                    onClick={executeMockShare}
-                    className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold"
+                    disabled={isSendingWhatsapp || (shareModal.type === 'whatsapp' && !sharePhone)}
+                    onClick={handleSendInvoice}
+                    className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white rounded-xl font-bold flex items-center gap-2"
                   >
-                    Send simulated updates
+                    {isSendingWhatsapp ? <><Loader2 className="w-3.5 h-3.5 animate-spin" /> Sending PDF...</> : (shareModal.type === 'whatsapp' ? 'Send Invoice PDF on WhatsApp' : 'Send Email')}
                   </button>
                 </div>
               </div>

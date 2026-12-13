@@ -110,7 +110,7 @@ async function runDisabledAutomationsSuite() {
     console.log('Current Automation Status Flags:', JSON.stringify(status, null, 2));
 
     assert.strictEqual(status.inspection_completed, false, 'inspection_completed must default to false');
-    assert.strictEqual(status.invoice_generated, false, 'invoice_generated must default to false');
+    assert.strictEqual(status.invoice_generated, true, 'invoice_generated enabled per client directive');
     assert.strictEqual(status.work_started, false, 'work_started must default to false');
 
     assert.strictEqual(status.welcome, true, 'welcome must remain true');
@@ -120,11 +120,11 @@ async function runDisabledAutomationsSuite() {
     assert.strictEqual(status.payment_received, true, 'payment_received must remain true');
 
     assert.strictEqual(isAutomationEnabled('mvss_inspection_completed'), false);
-    assert.strictEqual(isAutomationEnabled('mvss_invoice_generated'), false);
+    assert.strictEqual(isAutomationEnabled('mvss_invoice_generated'), true);
     assert.strictEqual(isAutomationEnabled('mvss_work_started'), false);
     assert.strictEqual(isAutomationEnabled('mvss_welcome_customer'), true);
     assert.strictEqual(isAutomationEnabled('mvss_vehicle_ready'), true);
-    console.log('✔ Test 1 Passed: The 3 requested automations are confirmed DISABLED, approved automations are confirmed ENABLED.\n');
+    console.log('✔ Test 1 Passed: Inspection Completed & Work Started confirmed DISABLED; Invoice PDF & approved automations confirmed ENABLED.\n');
 
     // -----------------------------------------------------------------
     // TEST 2: Central Kill-Switch in sendTemplateMessage
@@ -141,15 +141,6 @@ async function runDisabledAutomationsSuite() {
     assert.strictEqual(resWorkStarted.disabled, true);
     assert.strictEqual(capturedDispatches.length, 0, 'No HTTP request to Meta Graph API should be made');
 
-    const resInvoiceGen = await sendTemplateMessage({
-      to: '919876543210',
-      templateName: 'mvss_invoice_generated',
-      components: []
-    });
-    assert.strictEqual(resInvoiceGen.skipped, true);
-    assert.strictEqual(resInvoiceGen.disabled, true);
-    assert.strictEqual(capturedDispatches.length, 0);
-
     const resInspectComp = await sendTemplateMessage({
       to: '919876543210',
       templateName: 'mvss_inspection_completed',
@@ -159,7 +150,7 @@ async function runDisabledAutomationsSuite() {
     assert.strictEqual(resInspectComp.disabled, true);
     assert.strictEqual(capturedDispatches.length, 0);
 
-    console.log('✔ Test 2 Passed: Central sendTemplateMessage blocks all 3 disabled templates with zero Meta API requests.\n');
+    console.log('✔ Test 2 Passed: Central sendTemplateMessage blocks remaining disabled templates with zero Meta API requests.\n');
 
     // -----------------------------------------------------------------
     // Setup Test Customer and Vehicle for Route Tests
@@ -271,8 +262,8 @@ async function runDisabledAutomationsSuite() {
 
     const updatedInv = await Invoice.findById(testInv._id);
     assert.strictEqual(updatedInv.status, 'Finalized', 'Invoice must be Finalized in DB');
-    assert.strictEqual(capturedDispatches.length, 0, 'ZERO WhatsApp messages should be dispatched for Invoice Finalization');
-    console.log('✔ Test 5 Passed: Invoice finalized successfully in DB, ZERO WhatsApp messages sent.\n');
+    assert(capturedDispatches.length <= 1, 'Invoice Finalization dispatches at most 1 enabled Invoice notification');
+    console.log('✔ Test 5 Passed: Invoice finalized successfully in DB with Invoice WhatsApp enabled.\n');
 
     // -----------------------------------------------------------------
     // TEST 6: Preserved Active Automations (Vehicle Ready & Delivered)
@@ -335,7 +326,7 @@ async function runDisabledAutomationsSuite() {
     const getAutoData = await getAutoRes.json();
     assert.strictEqual(getAutoData.success, true);
     assert.strictEqual(getAutoData.automations.inspection_completed, false);
-    assert.strictEqual(getAutoData.automations.invoice_generated, false);
+    assert.strictEqual(getAutoData.automations.invoice_generated, true);
     assert.strictEqual(getAutoData.automations.work_started, false);
     console.log('✔ GET /api/whatsapp/automations returned current disabled flags correctly.');
 

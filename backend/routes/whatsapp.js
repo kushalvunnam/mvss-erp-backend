@@ -122,68 +122,83 @@ router.post('/webhook', async (req, res) => {
                             // Update our log asynchronously
                             await WhatsAppLog.findOneAndUpdate({ messageId }, { $set: updatePayload });
 
-                            // Synchronize delivery status directly to Estimate.whatsappHistory (all matching sub-entries)
-                            try {
-                                const Estimate = require('../models/Estimate');
-                                const estUpdateFields = {
-                                    'whatsappHistory.$[elem].status': statusString
-                                };
-                                if (statusString === 'delivered') {
-                                    estUpdateFields['whatsappHistory.$[elem].deliveredAt'] = statusTimestamp;
-                                } else if (statusString === 'read') {
-                                    estUpdateFields['whatsappHistory.$[elem].deliveredAt'] = statusTimestamp;
-                                    estUpdateFields['whatsappHistory.$[elem].readAt'] = statusTimestamp;
-                                } else if (statusString === 'failed') {
-                                    const errObj = status.errors?.[0];
-                                    const errorText = errObj
-                                        ? `[Code ${errObj.code}] ${errObj.title || 'Error'}: ${errObj.message || ''}${errObj.error_data?.details ? ` (${errObj.error_data.details})` : ''}`
-                                        : 'Meta Delivery Failed';
-                                    estUpdateFields['whatsappHistory.$[elem].error'] = errorText;
-                                    estUpdateFields['whatsappHistory.$[elem].failedAt'] = statusTimestamp;
-                                }
-
-                                let modifiedCount = 0;
+                            // Synchronize delivery status directly to Estimate.whatsappHistory and Invoice.whatsappHistory
+                            const syncDocumentHistoryWebhook = async (Model, modelLabel, includeTrackingStatus = false) => {
                                 try {
-                                    const updateResult = await Estimate.updateMany(
-                                        { 'whatsappHistory.messageId': messageId },
-                                        { $set: estUpdateFields },
-                                        { arrayFilters: [{ 'elem.messageId': messageId }] }
-                                    );
-                                    modifiedCount = updateResult?.modifiedCount || 0;
-                                } catch (arrayFilterErr) {
-                                    // Fallback for mocked/older stores without arrayFilters support
-                                    const matchedEsts = await Estimate.find({ 'whatsappHistory.messageId': messageId });
-                                    for (const estDoc of matchedEsts || []) {
-                                        let estChanged = false;
-                                        for (const histItem of estDoc.whatsappHistory || []) {
-                                            if (histItem.messageId === messageId) {
-                                                histItem.status = statusString;
-                                                if (statusString === 'delivered') histItem.deliveredAt = statusTimestamp;
-                                                else if (statusString === 'read') {
-                                                    histItem.deliveredAt = histItem.deliveredAt || statusTimestamp;
-                                                    histItem.readAt = statusTimestamp;
-                                                } else if (statusString === 'failed') {
-                                                    const errObj = status.errors?.[0];
-                                                    histItem.error = errObj
-                                                        ? `[Code ${errObj.code}] ${errObj.title || 'Error'}: ${errObj.message || ''}`
-                                                        : 'Meta Delivery Failed';
-                                                    histItem.failedAt = statusTimestamp;
+                                    const updateFields = {
+                                        'whatsappHistory.$[elem].status': statusString
+                                    };
+                                    const trackingUpdate = includeTrackingStatus
+                                        ? (statusString === 'sent' ? 'SENT'
+                                            : statusString === 'delivered' ? 'DELIVERED'
+                                            : statusString === 'read' ? 'READ'
+                                            : statusString === 'failed' ? 'FAILED'
+                                            : statusString === 'accepted' ? 'SUBMITTED' : null)
+                                        : null;
+                                    if (trackingUpdate) {
+                                        updateFields['whatsappHistory.$[elem].trackingStatus'] = trackingUpdate;
+                                    }
+                                    if (statusString === 'delivered') {
+                                        updateFields['whatsappHistory.$[elem].deliveredAt'] = statusTimestamp;
+                                    } else if (statusString === 'read') {
+                                        updateFields['whatsappHistory.$[elem].deliveredAt'] = statusTimestamp;
+                                        updateFields['whatsappHistory.$[elem].readAt'] = statusTimestamp;
+                                    } else if (statusString === 'failed') {
+                                        const errObj = status.errors?.[0];
+                                        const errorText = errObj
+                                            ? `[Code ${errObj.code}] ${errObj.title || 'Error'}: ${errObj.message || ''}${errObj.error_data?.details ? ` (${errObj.error_data.details})` : ''}`
+                                            : 'Meta Delivery Failed';
+                                        updateFields['whatsappHistory.$[elem].error'] = errorText;
+                                        updateFields['whatsappHistory.$[elem].failedAt'] = statusTimestamp;
+                                    }
+
+                                    let modifiedCount = 0;
+                                    try {
+                                        const updateResult = await Model.updateMany(
+                                            { 'whatsappHistory.messageId': messageId },
+                                            { $set: updateFields },
+                                            { arrayFilters: [{ 'elem.messageId': messageId }] }
+                                        );
+                                        modifiedCount = updateResult?.modifiedCount || 0;
+                                    } catch (arrayFilterErr) {
+                                        // Fallback for mocked/older stores without arrayFilters support
+                                        const matchedDocs = await Model.find({ 'whatsappHistory.messageId': messageId });
+                                        for (const docItem of matchedDocs || []) {
+                                            let changed = false;
+                                            for (const histItem of docItem.whatsappHistory || []) {
+                                                if (histItem.messageId === messageId) {
+                                                    histItem.status = statusString;
+                                                    if (trackingUpdate) histItem.trackingStatus = trackingUpdate;
+                                                    if (statusString === 'delivered') histItem.deliveredAt = statusTimestamp;
+                                                    else if (statusString === 'read') {
+                                                        histItem.deliveredAt = histItem.deliveredAt || statusTimestamp;
+                                                        histItem.readAt = statusTimestamp;
+                                                    } else if (statusString === 'failed') {
+                                                        const errObj = status.errors?.[0];
+                                                        histItem.error = errObj
+                                                            ? `[Code ${errObj.code}] ${errObj.title || 'Error'}: ${errObj.message || ''}`
+                                                            : 'Meta Delivery Failed';
+                                                        histItem.failedAt = statusTimestamp;
+                                                    }
+                                                    changed = true;
                                                 }
-                                                estChanged = true;
+                                            }
+                                            if (changed && typeof docItem.save === 'function') {
+                                                await docItem.save();
+                                                modifiedCount++;
                                             }
                                         }
-                                        if (estChanged && typeof estDoc.save === 'function') {
-                                            await estDoc.save();
-                                            modifiedCount++;
-                                        }
                                     }
+                                    if (modifiedCount > 0) {
+                                        console.log(`[WhatsApp Webhook] Synced status '${statusString}' for messageId ${messageId} to ${modifiedCount} ${modelLabel} record(s)`);
+                                    }
+                                } catch (syncErr) {
+                                    console.warn(`[WhatsApp Webhook] Error syncing status to ${modelLabel}.whatsappHistory:`, syncErr.message);
                                 }
-                                if (modifiedCount > 0) {
-                                    console.log(`[WhatsApp Webhook] Synced status '${statusString}' for messageId ${messageId} to ${modifiedCount} Estimate record(s)`);
-                                }
-                            } catch (estSyncErr) {
-                                console.warn('[WhatsApp Webhook] Error syncing status to Estimate.whatsappHistory:', estSyncErr.message);
-                            }
+                            };
+
+                            await syncDocumentHistoryWebhook(require('../models/Estimate'), 'Estimate', false);
+                            await syncDocumentHistoryWebhook(require('../models/Invoice'), 'Invoice', true);
 
                             // Synchronize delivery status directly to JobCard.whatsappHistory and individual items
                             try {
@@ -1370,6 +1385,29 @@ router.post('/setup-vehicle-photos-doc-template', auth, restrictTo('Admin', 'Sup
     }
 });
 
+// Register / Setup Document-Header Invoice PDF Template (mvss_invoice_doc) with Meta Graph API
+router.post('/setup-invoice-doc-template', auth, restrictTo('Admin', 'Super Admin'), async (req, res) => {
+    try {
+        const { createInvoiceDocTemplate, syncMetaTemplates: syncFn } = require('../services/whatsappService');
+        const result = await createInvoiceDocTemplate();
+        await syncFn();
+        if (result.success) {
+            return res.json({
+                success: true,
+                alreadyExists: Boolean(result.alreadyExists),
+                message: result.alreadyExists
+                    ? 'mvss_invoice_doc template is already registered on Meta WABA.'
+                    : 'mvss_invoice_doc template submitted to Meta for approval.',
+                result: result.data
+            });
+        }
+        return res.status(400).json({ success: false, error: result.error, details: result.details });
+    } catch (err) {
+        console.error('[WhatsApp] setup-invoice-doc-template error:', err);
+        return res.status(500).json({ error: err.message || 'Failed to setup invoice document template' });
+    }
+});
+
 // Register / Setup Direct Image-Header Vehicle Photo Template with Meta Graph API (no reply required)
 router.post('/setup-direct-photo-template', auth, restrictTo('Admin', 'Super Admin'), async (req, res) => {
     try {
@@ -1441,11 +1479,12 @@ router.get('/automations', auth, restrictTo('Admin', 'Super Admin'), (req, res) 
     return res.json({
         success: true,
         automations: getAutomationStatus(),
-        disabledByClientDirective: ['inspection_completed', 'invoice_generated', 'work_started'],
+        disabledByClientDirective: ['inspection_completed', 'work_started'],
         activeApprovedAutomations: [
             'welcome',
             'estimate_created',
             'estimate_approved',
+            'invoice_generated',
             'vehicle_ready',
             'vehicle_delivered',
             'vehicle_received',

@@ -97,7 +97,7 @@ async function runTests() {
     if (String(url).includes('/subscribed_apps')) {
       return { status: 200, data: { data: [{ whatsapp_business_api_data: { id: '1055103783590985', name: 'MVSS Automobiles' } }] } };
     }
-    if (String(url).includes('/message_templates') && String(url).includes('name=mvss_vehicle_photos_doc')) {
+    if (String(url).includes('/message_templates') && (String(url).includes('name=mvss_vehicle_photos_doc') || String(url).includes('name=mvss_invoice_doc'))) {
       return { status: 200, data: { data: [] } };
     }
     if (String(url).includes('/message_templates')) {
@@ -111,6 +111,13 @@ async function runTests() {
               category: 'UTILITY',
               language: 'en',
               components: waService.CANONICAL_TEMPLATES.mvss_vehicle_photos_doc.components
+            },
+            {
+              name: 'mvss_invoice_doc',
+              status: 'APPROVED',
+              category: 'UTILITY',
+              language: 'en',
+              components: waService.CANONICAL_TEMPLATES.mvss_invoice_doc.components
             },
             {
               name: 'mvss_vehicle_photos_available',
@@ -178,6 +185,9 @@ async function runTests() {
   };
 
   // In-memory store stubs (NEVER touches real DB)
+  const Invoice = require('../models/Invoice');
+  Invoice.updateMany = async () => ({ modifiedCount: 0 });
+  Invoice.find = async () => [];
   const logsById = new Map();
   const logsByKey = new Map();
   let logSeq = 1;
@@ -254,8 +264,8 @@ async function runTests() {
     assert.strictEqual(regDocRes.data.id, 'tmpl_new_doc_1');
 
     const syncReport = await waService.syncMetaTemplates(axios);
-    assert.strictEqual(syncReport.templatesAudit.count, 5, 'BUG-08: count must equal retrieved template count');
-    assert.strictEqual(syncReport.templatesAudit.totalCount, 5);
+    assert.strictEqual(syncReport.templatesAudit.count, 6, 'BUG-08: count must equal retrieved template count');
+    assert.strictEqual(syncReport.templatesAudit.totalCount, 6);
     const serviceRemAudit = syncReport.templatesAudit.automationsAudit.find(a => a.templateName === 'mvss_service_remainder');
     assert.strictEqual(serviceRemAudit.triggerWired, false, 'Unwired templates must report triggerWired=false accurately');
     assert.strictEqual(serviceRemAudit.readyForCustomerDispatch, false, 'Unwired templates must not falsely claim automated dispatch ready');
@@ -310,10 +320,10 @@ async function runTests() {
     console.log('✔ TEST 2 PASSED: Feedback reminder defaults to 3 days & safely handles customAxios=null.\n');
 
     // -------------------------------------------------------------------------
-    // TEST 3: STEP 4 Protected Disabled Automations
+    // TEST 3: Protected Disabled Automations (Inspection Completed & Work Started) + Enabled Invoice PDF
     // -------------------------------------------------------------------------
-    console.log('--- TEST 3: Disabled Automations Strictly Blocked ---');
-    for (const disabledTpl of ['mvss_inspection_completed', 'mvss_invoice_generated', 'mvss_work_started']) {
+    console.log('--- TEST 3: Disabled Automations Blocked & Invoice Automation Enabled ---');
+    for (const disabledTpl of ['mvss_inspection_completed', 'mvss_work_started']) {
       assert.strictEqual(waService.isAutomationEnabled(disabledTpl), false, `${disabledTpl} must remain disabled`);
       const skipRes = await waService.sendTemplateMessage({
         to: '918008092742',
@@ -323,8 +333,10 @@ async function runTests() {
       assert.strictEqual(skipRes.disabled, true, `${disabledTpl} dispatch must be blocked`);
       assert.strictEqual(skipRes.skipped, true);
     }
+    assert.strictEqual(waService.isAutomationEnabled('mvss_invoice_generated'), true, 'mvss_invoice_generated must be enabled');
+    assert.strictEqual(waService.isAutomationEnabled('mvss_invoice_doc'), true, 'mvss_invoice_doc must be enabled');
     assert.strictEqual(dispatchedPayloads.length, beforePayloads + 1, 'No Meta request may occur for disabled automations');
-    console.log('✔ TEST 3 PASSED: All 3 disabled automations remain strictly blocked.\n');
+    console.log('✔ TEST 3 PASSED: Inspection Completed & Work Started remain blocked; Invoice PDF automation enabled.\n');
 
     // -------------------------------------------------------------------------
     // TEST 4: BUG-02 & STEP 5 Webhook HMAC Security + BUG-04 Retry + BUG-05/06 Estimates
@@ -506,7 +518,7 @@ async function runTests() {
     p11Jc.whatsappHistory.id = (hid) => p11Jc.whatsappHistory.find(h => String(h._id) === String(hid));
 
     JobCard.findById = () => {
-      const ch = { populate: () => ch, then: (res, rej) => Promise.resolve(p11Jc).then(res, rej) };
+      const ch = { populate: () => ch, lean: () => Promise.resolve(p11Jc), then: (res, rej) => Promise.resolve(p11Jc).then(res, rej) };
       return ch;
     };
     JobCard.find = (q) => {
@@ -558,6 +570,96 @@ async function runTests() {
         action: 'send_doc_template'
       }, { headers: { Authorization: `Bearer ${adminToken}` } });
       assert.strictEqual(dupDocRes.data.duplicatePrevented, true, 'Duplicate doc-template dispatch must be prevented');
+
+      // TEST 6: Invoice PDF Document-Header Template & Automatic/Manual Delivery + Webhook Sync
+      console.log('--- TEST 6: Invoice PDF Document-Header WhatsApp Dispatch & Webhook Sync ---');
+      const createInvDocRes = await waService.createInvoiceDocTemplate(axios);
+      assert.strictEqual(createInvDocRes.success, true, 'createInvoiceDocTemplate must succeed');
+      const invRouter = require('../routes/invoices');
+      jcApp.use('/api/invoices', invRouter);
+
+      const mockInvDoc = {
+        _id: 'inv_p11_1',
+        invoiceNo: 'MVSS/INV/26-27/901',
+        jobCardId: p11Jc._id,
+        customerId: p11Jc.customerId._id,
+        vehicleId: p11Jc.vehicleId._id,
+        date: new Date(),
+        parts: [{ name: 'Oil Filter', hsnCode: '8421', qty: 1, rate: 500, gstPercent: 18, amount: 500, gstAmount: 90, total: 590 }],
+        labour: [],
+        gstDetails: { isInterstate: false },
+        totals: { partsTotal: 500, labourTotal: 0, gstTotal: 90, grandTotal: 590, roundedGrandTotal: 590, discount: 0 },
+        grandTotalWords: 'Rupees Five Hundred Ninety Only',
+        status: 'Finalized',
+        paymentStatus: 'Paid',
+        whatsappHistory: [],
+        revisionHistory: [],
+        save: async function () { return this; }
+      };
+      const Customer = require('../models/Customer');
+      const Vehicle = require('../models/Vehicle');
+      const AuditLog = require('../models/AuditLog');
+      const origInvFindById = Invoice.findById;
+      const origInvUpdateMany = Invoice.updateMany;
+      const origInvFind = Invoice.find;
+      const origCustFindById = Customer.findById;
+      const origVehFindById = Vehicle.findById;
+      const origAuditCreate = AuditLog.create;
+      try {
+        Invoice.findById = () => ({ lean: async () => mockInvDoc, then: (res, rej) => Promise.resolve(mockInvDoc).then(res, rej) });
+        Customer.findById = () => ({ lean: async () => p11Jc.customerId });
+        Vehicle.findById = () => ({ lean: async () => p11Jc.vehicleId });
+        AuditLog.create = async () => ({});
+        Invoice.updateMany = async () => { throw new Error('Test fallback arrayFilters'); };
+        Invoice.find = async (q) => (q?.['whatsappHistory.messageId'] ? [mockInvDoc] : []);
+
+        const invSendRes = await origAxiosPost(`${jcBaseUrl}/api/invoices/${mockInvDoc._id}/send-whatsapp`, {}, {
+          headers: { Authorization: `Bearer ${adminToken}` },
+          validateStatus: () => true
+        });
+        assert.strictEqual(invSendRes.status, 200, 'Invoice PDF WhatsApp send must return 200');
+        assert.strictEqual(invSendRes.data.templateName, 'mvss_invoice_doc');
+        assert.strictEqual(invSendRes.data.pdfFilename, 'MVSS_Invoice_MVSS_INV_26-27_901.pdf');
+        assert(invSendRes.data.messageId, 'Invoice send must return wamid');
+        assert.strictEqual(mockInvDoc.whatsappHistory.length, 1);
+        assert.strictEqual(mockInvDoc.whatsappHistory[0].trackingStatus, 'SUBMITTED');
+
+        const invPayload = dispatchedPayloads[dispatchedPayloads.length - 1].payload;
+        assert.strictEqual(invPayload.template.name, 'mvss_invoice_doc');
+        assert.strictEqual(invPayload.template.components[0].type, 'header');
+        assert.strictEqual(invPayload.template.components[0].parameters[0].type, 'document');
+        assert(invPayload.template.components[0].parameters[0].document.id, 'Invoice template must attach Meta mediaId');
+        assert.strictEqual(invPayload.template.components[1].parameters.length, 5, 'mvss_invoice_doc must pass 5 body parameters');
+
+        // Duplicate send without force must return alreadySent
+        const dupInvRes = await origAxiosPost(`${jcBaseUrl}/api/invoices/${mockInvDoc._id}/send-whatsapp`, {}, {
+          headers: { Authorization: `Bearer ${adminToken}` }
+        });
+        assert.strictEqual(dupInvRes.data.alreadySent, true, 'Duplicate Invoice PDF dispatch without force must skip cleanly');
+
+        // Webhook delivered/read updates Invoice.whatsappHistory cleanly
+        for (const [hookStatus, expectedTracking] of [['delivered', 'DELIVERED'], ['read', 'READ']]) {
+          const raw = JSON.stringify({
+            object: 'whatsapp_business_account',
+            entry: [{ changes: [{ value: { metadata: { phone_number_id: '1372086429332074' }, statuses: [{ id: invSendRes.data.messageId, status: hookStatus, timestamp: String(Math.floor(Date.now() / 1000)) }] } }] }]
+          });
+          const sig = 'sha256=' + crypto.createHmac('sha256', process.env.META_WA_APP_SECRET).update(raw).digest('hex');
+          const whRes = await origAxiosPost(`${jcBaseUrl}/api/whatsapp/webhook`, raw, {
+            headers: { 'Content-Type': 'application/json', 'X-Hub-Signature-256': sig }
+          });
+          assert.strictEqual(whRes.status, 200);
+          assert.strictEqual(mockInvDoc.whatsappHistory[0].status, hookStatus);
+          assert.strictEqual(mockInvDoc.whatsappHistory[0].trackingStatus, expectedTracking);
+        }
+        console.log('✔ TEST 6 PASSED: mvss_invoice_doc template, PDF attachment, duplicate guard & webhook sync passed.\n');
+      } finally {
+        Invoice.findById = origInvFindById;
+        Invoice.updateMany = origInvUpdateMany;
+        Invoice.find = origInvFind;
+        Customer.findById = origCustFindById;
+        Vehicle.findById = origVehFindById;
+        AuditLog.create = origAuditCreate;
+      }
     } finally {
       if (fs.existsSync(sampleImgPath)) fs.unlinkSync(sampleImgPath);
       jcServer.close();
